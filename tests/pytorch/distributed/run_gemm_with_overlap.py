@@ -152,7 +152,7 @@ def _parse_args(argv=None, namespace=None):
         "--use-cuda-graphs", action="store_true", default=False, help="Use CUDA graphs."
     )
     parser.add_argument(
-        "--use-cublasmp", action="store_true", default=False, help="Use cuBLASMp backend."
+        "--use-cublasmp", action="store_true", default=False, help="Use cuBLASMp (Flux on ROCm)."
     )
     parser.add_argument(
         "--rtol",
@@ -176,6 +176,8 @@ def _parse_args(argv=None, namespace=None):
         "-v", "--verbose", action="store_true", default=False, help="Verbose info messages."
     )
     opts = parser.parse_args(argv, namespace)
+    if torch.version.hip is not None and opts.clock_speed > 0:
+        parser.error("--clock-speed requires NVIDIA GPUs and nvidia-smi")
 
     if opts.bulk_overlap:
         if opts.p2p:
@@ -219,17 +221,18 @@ def _main(opts):
         LOCAL_RANK = int(os.getenv("LOCAL_RANK", "0"))
         LOCAL_SIZE = int(os.getenv("LOCAL_WORLD_SIZE", str(torch.cuda.device_count())))
 
-    result = subprocess.run(
-        "nvidia-smi -q | grep -m1 CliqueId | awk '{printf $3}'",
-        capture_output=True,
-        text=True,
-        shell=True,
-        check=False,
-    )
+    if torch.version.hip is None:
+        result = subprocess.run(
+            "nvidia-smi -q | grep -m1 CliqueId | awk '{printf $3}'",
+            capture_output=True,
+            text=True,
+            shell=True,
+            check=False,
+        )
 
-    if result.stdout == "0":  # Extra checks for non-MNNVL platforms
-        assert WORLD_SIZE == LOCAL_SIZE
-        assert LOCAL_SIZE <= torch.cuda.device_count()
+        if result.stdout == "0":  # Extra checks for non-MNNVL platforms
+            assert WORLD_SIZE == LOCAL_SIZE
+            assert LOCAL_SIZE <= torch.cuda.device_count()
 
     # Fix clock speed
     torch.cuda.set_device(LOCAL_RANK)
@@ -296,8 +299,19 @@ def _main(opts):
         dist_init_kwargs["device_id"] = torch.device(f"cuda:{LOCAL_RANK}")
     assert dist.is_nccl_available()
     dist.init_process_group(**dist_init_kwargs)
-    tp_group = dist.new_group(
-        backend="nccl", pg_options=dist.ProcessGroupNCCL.Options(is_high_priority_stream=True)
+    use_flux = (
+        torch.version.hip is not None
+        and opts.use_cublasmp
+        and getattr(te.module.base.tex, "_has_flux_comm_gemm", False)
+    )
+    if use_flux and WORLD_SIZE != LOCAL_SIZE:
+        raise RuntimeError("Flux requires a single-node TP group for this benchmark")
+    tp_group = (
+        dist.group.WORLD
+        if use_flux
+        else dist.new_group(
+            backend="nccl", pg_options=dist.ProcessGroupNCCL.Options(is_high_priority_stream=True)
+        )
     )
     tp_rank = dist.get_rank(tp_group)
     tp_size = dist.get_world_size(tp_group)
@@ -310,11 +324,13 @@ def _main(opts):
     )
 
     # Initialize backend used in bootstrapping Userbuffers
-    if opts.bootstrap_backend == "gloo":
+    if use_flux:
+        opts.bootstrap_backend = dist.get_backend(tp_group)
+    elif opts.bootstrap_backend == "gloo":
         assert dist.is_gloo_available()
     elif opts.bootstrap_backend == "mpi":
         assert dist.is_mpi_available()
-    bootstrap_pg = dist.new_group(backend=opts.bootstrap_backend)
+    bootstrap_pg = tp_group if use_flux else dist.new_group(backend=opts.bootstrap_backend)
     dist_print(
         f'Bootstrapping comm+GEMM overlap with backend="{opts.bootstrap_backend}"',
         src=0,
@@ -327,7 +343,7 @@ def _main(opts):
 
     helper = (
         tex.CommOverlapHelper()
-        if tex.ubuf_built_with_mpi()
+        if not use_flux and tex.ubuf_built_with_mpi()
         else tex.CommOverlapHelper(bootstrap_pg, tp_group)
     )
 
@@ -534,7 +550,7 @@ def _main(opts):
     if opts.quantization == "fp8":
         # Structure to maintain amax and scale/scale_inv information for the kernel and input
         num_gemms = 6 if ub_obj2 is not None else 3
-        fp8_dtype = te.DType.kFloat8E4M3
+        fp8_dtype = tex.DType.kFloat8E4M3 if torch.version.hip is not None else te.DType.kFloat8E4M3
         fp8_scales = torch.ones(num_gemms, dtype=torch.float, device="cuda")
         fp8_amaxes = torch.zeros(num_gemms, dtype=torch.float, device="cuda")
 
@@ -716,6 +732,8 @@ def _main(opts):
     start_events = [torch.cuda.Event(enable_timing=True) for _ in range(total_iters)]
     end_events = [torch.cuda.Event(enable_timing=True) for _ in range(total_iters)]
     torch.cuda.synchronize()
+    if torch.version.hip is not None:
+        torch.cuda.reset_peak_memory_stats()
 
     if opts.use_cuda_graphs:
         # Trace the CUDA graph first
@@ -770,10 +788,14 @@ def _main(opts):
             ),
         ]
     )
+    if use_flux:
+        gemm_name = "hyAggemm" if opts.comm_type == tex.CommOverlapType.AG else "hyGemmRs"
     timing_info = (
         f"Avg. GPU time for {gemm_name}: {avg_gpu_time} ms "
         + f"({opts.warmup_iters} warmup + {opts.timing_iters} timing runs)"
     )
+    if torch.version.hip is not None:
+        timing_info += f" | Peak allocated memory: {torch.cuda.max_memory_allocated() / 2**20:.2f} MiB"
     dist_print(timing_info, section=True, info=True, group=tp_group)
 
     # Compare against standard GEMM

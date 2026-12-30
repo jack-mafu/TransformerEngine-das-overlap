@@ -63,6 +63,10 @@ os.environ["CUDA_DEVICE_MAX_CONNECTIONS"] = "1"
 torch._dynamo.reset()
 
 
+# Flux supports FP8 split GEMMs, but the layer tests use HYBRID or MXFP8.
+FP8_LAYER_BACKENDS = (False,) if torch.version.hip is not None else (False, True)
+
+
 def _run_gemm_with_overlap(
     comm_type, bulk, p2p, atomic, aggregate, quantization, use_cublasmp=False
 ):
@@ -101,7 +105,13 @@ def _run_gemm_with_overlap(
                 pytest.skip(
                     "cuBLASMp comm+GEMM overlap does not yet support MXFP8 (block scaling)."
                 )
-            if comm_type == "RS" and not p2p and not tex.device_supports_multicast():
+            # The ROCm backend uses Flux for both RS variants and needs no NVSwitch.
+            if (
+                torch.version.hip is None
+                and comm_type == "RS"
+                and not p2p
+                and not tex.device_supports_multicast()
+            ):
                 pytest.skip(
                     "cuBLASMp non-P2P reduce-scatter requires NVSwitch (multicast support)."
                 )
@@ -304,7 +314,7 @@ def test_layers_with_overlap_bf16(
     )
 
 
-@pytest.mark.parametrize("use_cublasmp", (False, True))
+@pytest.mark.parametrize("use_cublasmp", FP8_LAYER_BACKENDS)
 @pytest.mark.parametrize(
     "quantization",
     ["fp8_delayed_scaling", "fp8_current_scaling", "mxfp8"],
@@ -409,7 +419,7 @@ def test_multi_layer_with_overlap_bf16(
     )
 
 
-@pytest.mark.parametrize("use_cublasmp", (False, True))
+@pytest.mark.parametrize("use_cublasmp", FP8_LAYER_BACKENDS)
 @pytest.mark.parametrize(
     "quantization",
     ["fp8_delayed_scaling", "fp8_current_scaling", "mxfp8"],

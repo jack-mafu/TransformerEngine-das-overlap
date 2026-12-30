@@ -35,11 +35,7 @@ if(USE_CUDA)
   set(CMAKE_CUDA_STANDARD_REQUIRED ON)
   project(transformer_engine_distributed_tests LANGUAGES CUDA CXX)
 else()
-  # This subproject has NO device kernels (.hip / __global__). Use plain CXX.
-  # Do NOT mirror tests/cpp's "foreach(rocm_arch) --offload-arch" pattern here:
-  # that forces hipcc to device-compile torch headers for every gfx → amdgcn-link OOM.
-  # hipcc/dcc compiling a .cpp without --offload-arch treats it as host code — which is
-  # exactly what we need. HIP runtime API (hipSetDevice etc.) comes from hip::host below.
+  # Enable HIP below after selecting the test architectures.
   project(transformer_engine_distributed_tests LANGUAGES CXX)
 endif()
 
@@ -168,7 +164,7 @@ if(USE_CUDA OR USE_ROCM)
   endif()
   target_include_directories(test_comm_gemm PRIVATE
     ${MPI_CXX_INCLUDE_PATH} $ENV{CUBLASMP_HOME}/include)
-  # If libtransformer_engine.so was built with NVTE_WITH_FLUX=1, it now carries
+  # If libtransformer_engine.so was built with NVTE_WITH_CUBLASMP=1 on ROCm, it now carries
   # DT_NEEDED entries for libtorch* and libflux_cuda.so (with rpath set in
   # transformer_engine/common/CMakeLists.txt).  We still add rpath-link to the
   # PyTorch lib dir here so the *static* linker can resolve transitive UND
@@ -189,12 +185,30 @@ if(USE_CUDA OR USE_ROCM)
   endif()
 
   if(USE_ROCM)
+    # TE loads libtorch_python. Both GTest discovery and MPI workers need
+    # libpython even though the executable itself calls no Python functions.
+    find_package(Python3 COMPONENTS Interpreter Development.Embed REQUIRED)
+    # hip::device can pull in another Clang version's builtins with an
+    # incompatible host half ABI. Resolve conversions with the HIP compiler first.
+    execute_process(COMMAND "${CMAKE_HIP_COMPILER}" --rtlib=compiler-rt -print-libgcc-file-name
+                    OUTPUT_VARIABLE _te_hip_builtins OUTPUT_STRIP_TRAILING_WHITESPACE
+                    RESULT_VARIABLE _te_builtins_rc)
+    if(_te_builtins_rc EQUAL 0 AND EXISTS "${_te_hip_builtins}")
+      list(APPEND test_comm_gemm_LINKER_LIBS "${_te_hip_builtins}")
+    endif()
+    # Some DTK installations ship libhiprtc without a hip::hiprtc target.
+    if(TARGET hip::hiprtc)
+      set(TE_TEST_HIPRTC hip::hiprtc)
+    else()
+      find_library(TE_TEST_HIPRTC NAMES hiprtc HINTS ENV ROCM_PATH PATH_SUFFIXES lib lib64 REQUIRED)
+    endif()
     list(APPEND test_comm_gemm_LINKER_LIBS
       hip::host
       hip::device
       GTest::gtest_main
       ${TE_LIB}
-      hip::hiprtc
+      ${TE_TEST_HIPRTC}
+      "-Wl,--push-state,--no-as-needed" Python3::Python "-Wl,--pop-state"
       ${NCCL_LIB}
       OpenMP::OpenMP_CXX
       MPI::MPI_CXX)
