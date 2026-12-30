@@ -13,6 +13,7 @@
  ************************************************************************/
 
 #include <transformer_engine/flux_comm_gemm.h>
+#include <transformer_engine/gemm.h>
 
 #include "../common.h"
 #include "../util/cuda_runtime.h"
@@ -274,6 +275,80 @@ void nvte_flux_comm_gemm_ctx_destroy(NVTEFluxCommGemmCtx *ctx) {
   // Cached operators own IPC buffers used by in-flight GPU work.
   NVTE_CHECK_CUDA(cudaStreamSynchronize(ctx->stream));
   delete ctx;
+}
+
+// 为让 test_comm_gemm.cu 的混合 FP8 用例通过，在 Flux 原生支持前用 TE GEMM 和 RCCL 兜底。
+void mixed_fp8_comm_gemm(NVTEFluxCommGemmCtx *ctx, ncclComm_t comm, bool all_gather,
+                         int64_t m, int64_t n, int64_t k, NVTETensor a, NVTETensor b,
+                         NVTETensor d, NVTETensor bias, NVTETensor pre_act_out,
+                         cudaStream_t main_stream) {
+  const auto *weight = convertNVTETensorCheck(a);
+  const auto *input = convertNVTETensorCheck(b);
+  auto *output = convertNVTETensorCheck(d);
+  int size, rank;
+  NVTE_CHECK_NCCL(ncclCommCount(comm, &size));
+  NVTE_CHECK_NCCL(ncclCommUserRank(comm, &rank));
+  NVTE_CHECK(size == ctx->world_size && rank == ctx->process_group->getRank(),
+             "Mixed FP8: communicator rank or size mismatch.");
+  NVTE_CHECK(m > 0 && n > 0 && k > 0 && n % size == 0 && (all_gather ? m : k) % size == 0,
+             "Mixed FP8: invalid global or sharded dimensions.");
+  const size_t features = all_gather ? m / size : m;
+  const size_t reduction = all_gather ? k : k / size;
+  const size_t tokens = n / size;
+  NVTE_CHECK(weight->data.dptr && input->data.dptr && output->data.dptr &&
+                 weight->data.shape == std::vector<size_t>({features, reduction}) &&
+                 input->data.shape == std::vector<size_t>({all_gather ? tokens : size_t(n), reduction}) &&
+                 output->data.shape == std::vector<size_t>({all_gather ? size_t(n) : tokens, features}) &&
+                 output->data.dtype == DType::kFloat16,
+             "Mixed FP8: expected TN shards and FP16 output.");
+  for (const auto *t : {weight, input}) {
+    NVTE_CHECK(t->scaling_mode == NVTE_DELAYED_TENSOR_SCALING && t->scale_inv.dptr &&
+                   t->scale_inv.numel() == 1 && t->scale_inv.dtype == DType::kFloat32,
+               "Mixed FP8: expected one FP32 inverse scale per operand.");
+  }
+  const ForwardEpilogue epilogue(convertNVTETensor(bias), convertNVTETensor(pre_act_out),
+                                  output, /*grad=*/false, /*accumulate=*/false);
+  submit_flux(*ctx, main_stream, [&] {
+    auto dst = rowwise_nvte_to_torch(output);
+    const auto bytes = dst.options().dtype(at::kByte);
+    constexpr size_t workspace_bytes = 32 << 20;
+    auto storage = at::empty({workspace_bytes}, bytes);
+    TensorWrapper workspace(storage.data_ptr(), std::vector<size_t>{workspace_bytes}, DType::kByte);
+    TensorWrapper empty(nullptr, std::vector<size_t>{0}, DType::kFloat16);
+    auto gemm = [&](NVTETensor activation, NVTETensor result) {
+      nvte_cublas_gemm(a, activation, result, empty.data(), empty.data(), /*transa=*/true,
+                       /*transb=*/false, /*grad=*/false, workspace.data(), /*accumulate=*/false,
+                       /*use_split_accumulator=*/true, /*math_sm_count=*/0, ctx->stream);
+    };
+    if (all_gather) {
+      // Gather raw FP8 bytes and their scales in rank order. Each B shard
+      // can have a different scale, so apply it to just that shard's GEMM.
+      auto gathered = at::empty({n, k}, bytes);
+      auto scales = at::empty({size}, dst.options().dtype(at::kFloat));
+      NVTE_CHECK_NCCL(ncclAllGather(input->data.dptr, gathered.data_ptr(), input->numel(),
+                                    ncclUint8, comm, ctx->stream));
+      NVTE_CHECK_NCCL(ncclAllGather(input->scale_inv.dptr, scales.data_ptr(), 1, ncclFloat,
+                                    comm, ctx->stream));
+      for (int peer = 0; peer < size; ++peer) {
+        TensorWrapper shard(gathered.data_ptr<uint8_t>() + peer * input->numel(),
+                            std::vector<size_t>{tokens, reduction}, input->data.dtype,
+                            nullptr, nullptr, scales.data_ptr<float>() + peer);
+        TensorWrapper result(dst.data_ptr<at::Half>() + peer * tokens * features,
+                             std::vector<size_t>{tokens, features}, DType::kFloat16);
+        gemm(shard.data(), result.data());
+      }
+    } else {
+      // HIP Userbuffers reduces two-byte values as BF16. Keep the GEMM
+      // partials in FP16 and explicitly request an FP16 sum from RCCL.
+      auto partial = at::empty({n, m}, dst.options());
+      TensorWrapper result(partial.data_ptr(), std::vector<size_t>{size_t(n), features},
+                           DType::kFloat16);
+      gemm(b, result.data());
+      NVTE_CHECK_NCCL(ncclReduceScatter(partial.data_ptr(), dst.data_ptr(), output->numel(),
+                                        ncclFloat16, ncclSum, comm, ctx->stream));
+    }
+    epilogue.apply(dst);
+  });
 }
 
 void nvte_flux_all_gather_gemm(NVTEFluxCommGemmCtx *ctx, int64_t m, int64_t n, int64_t k,

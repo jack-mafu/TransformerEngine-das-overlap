@@ -353,12 +353,6 @@ class CommGemmFixure : public ::testing::TestWithParam<Params> {
 
   template <typename AType, typename BType, typename DType, typename BiasType>
   void Run(bool transa, bool transb, size_t m, size_t n, size_t k, float tol) {
-#ifdef USE_ROCM
-    if constexpr ((std::is_same_v<AType, test::fp8e4m3> && std::is_same_v<BType, test::fp8e5m2>) ||
-                  (std::is_same_v<AType, test::fp8e5m2> && std::is_same_v<BType, test::fp8e4m3>)) {
-      GTEST_SKIP() << "AG/RS requires matching FP8 input formats on ROCm";
-    }
-#endif
     if (!AllDTypesSupported<AType, BType, DType, BiasType>(rank_))
       GTEST_SKIP() << "FP8 is not supported on device " << rank_;
 

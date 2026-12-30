@@ -43,6 +43,13 @@ NVTEFluxCommGemmCtx *nvte_flux_comm_gemm_ctx_create(
 /*! \brief Destroy context. */
 void nvte_flux_comm_gemm_ctx_destroy(NVTEFluxCommGemmCtx *ctx);
 
+// Public C API only. Uses the caller's RCCL communicator and the original
+// column-major A/B order, without entering a same-format Flux kernel.
+void mixed_fp8_comm_gemm(NVTEFluxCommGemmCtx *ctx, ncclComm_t comm, bool all_gather,
+                         int64_t m, int64_t n, int64_t k, NVTETensor a, NVTETensor b,
+                         NVTETensor d, NVTETensor bias, NVTETensor pre_act_out,
+                         cudaStream_t main_stream);
+
 /*! \brief AllGather + GEMM, same tensor roles as \ref nvte_all_gather_gemm.
  *
  *  Layout matches flux-develop-dtk test/cpp_test/ag_test/main.cpp (row-major buffers):

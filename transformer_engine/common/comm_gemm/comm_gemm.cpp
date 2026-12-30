@@ -696,6 +696,14 @@ void nvte_comm_gemm_ctx_destroy(NVTECommGemmCtx* ctx) {
 
 #ifdef USE_ROCM
 namespace {
+bool use_mixed_fp8(NVTECommGemmCtx* ctx, NVTETensor a, NVTETensor b, bool transa, bool transb,
+                   bool grad, bool accumulate) {
+  if (!ctx || !ctx->comm || !transa || transb || grad || accumulate) return false;
+  const auto a_type = convertNVTETensorCheck(a)->data.dtype;
+  const auto b_type = convertNVTETensorCheck(b)->data.dtype;
+  return a_type != b_type && is_fp8_dtype(a_type) && is_fp8_dtype(b_type);
+}
+
 // TE passes column-major weight A and activation B. Flux consumes row-major
 // activation first, so swap both the operands and their inverse scales.
 struct FluxOperands {
@@ -733,6 +741,11 @@ void nvte_all_gather_gemm(NVTECommGemmCtx* ctx, int64_t m, int64_t n, int64_t k,
                           NVTECommGemmAlgoType algo) {
   NVTE_API_CALL(nvte_all_gather_gemm);
 #ifdef USE_ROCM
+  if (use_mixed_fp8(ctx, a, b, transa, transb, grad, accumulate)) {
+    NVTE_COMM_GEMM_FLUX_LOG("mixed FP8 AG: RCCL + TE GEMM rank=%d\n", ctx->rank);
+    return mixed_fp8_comm_gemm(ctx->flux_ctx, ctx->comm, /*all_gather=*/true, m, n, k, a, b,
+                               d, bias, pre_act_out, main_stream);
+  }
   transformer_engine::dispatch_flux_ag(ctx, m, n, k, a, b, d, bias, pre_act_out, transa, transb,
                                        grad, accumulate, comm_sm_count, main_stream);
 #else
@@ -789,6 +802,11 @@ void nvte_gemm_reduce_scatter(NVTECommGemmCtx* ctx, int64_t m, int64_t n, int64_
                               cudaStream_t main_stream, NVTECommGemmAlgoType algo) {
   NVTE_API_CALL(nvte_gemm_reduce_scatter);
 #ifdef USE_ROCM
+  if (use_mixed_fp8(ctx, a, b, transa, transb, grad, accumulate)) {
+    NVTE_COMM_GEMM_FLUX_LOG("mixed FP8 RS: TE GEMM + RCCL FP16 rank=%d\n", ctx->rank);
+    return mixed_fp8_comm_gemm(ctx->flux_ctx, ctx->comm, /*all_gather=*/false, m, n, k, a, b,
+                               d, bias, pre_act_out, main_stream);
+  }
   dispatch_flux_rs(ctx, m, n, k, a, b, d, bias, pre_act_out, transa, transb, grad,
                    accumulate, comm_sm_count, main_stream);
 #else
