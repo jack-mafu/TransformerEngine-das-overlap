@@ -13,11 +13,9 @@ option(USE_ROCM "Use ROCm" OFF)
 option(USE_HIPBLASLT "Use HIPBLASLT" ON)
 # Temp unsupport  aottriton\ck backend and Use ROCBLAS
 option(USE_ROCBLAS "Use ROCBLAS" OFF)
-option(NVTE_WITH_FLUX "Use ByteDance Flux for fused comm+GEMM (AG / RS)" OFF)
+option(NVTE_WITH_CUBLASMP "Use fused tensor parallel GEMMs (cuBLASMp on CUDA, Flux on ROCm)" OFF)
 set(FLUX_ROOT "" CACHE PATH
     "Path to Flux source root (headers under include/interface and include/ths_op)")
-set(FLUX_THS_SO "" CACHE FILEPATH
-    "Optional: path to flux_ths_pybind*.so from byte-flux wheel (runtime preload helper)")
 
 if(NOT USE_ROCM)
   if(((EXISTS "/opt/dtk/") OR (EXISTS $ENV{ROCM_PATH})) AND NOT (EXISTS "/bin/nvcc"))
@@ -618,11 +616,7 @@ else()
   list(APPEND transformer_engine_SOURCES ${transformer_engine_cuda_arch_specific_sources}
                                         ${transformer_engine_cuda_sources}
                                         ${transformer_engine_cpp_sources})
-  if (NVTE_WITH_CUBLASMP OR NVTE_WITH_FLUX)
-    list(APPEND transformer_engine_SOURCES
-      comm_gemm/comm_gemm.cpp)
-  endif()
-  if (NVTE_WITH_FLUX)
+  if (NVTE_WITH_CUBLASMP)
     list(APPEND transformer_engine_SOURCES
       comm_gemm/flux_comm_gemm.cpp)
   endif()
@@ -721,10 +715,11 @@ if (NVTE_ENABLE_NVSHMEM)
     target_include_directories(transformer_engine PUBLIC ${NVSHMEMAPI_INCLUDE_DIR})
 endif()
 
-option(NVTE_WITH_CUBLASMP "Use cuBLASMp for tensor parallel GEMMs" OFF)
 if (NVTE_WITH_CUBLASMP)
-
     target_compile_definitions(transformer_engine PRIVATE NVTE_WITH_CUBLASMP)
+endif()
+
+if (NVTE_WITH_CUBLASMP AND NOT USE_ROCM)
     target_include_directories(transformer_engine PRIVATE ${CUBLASMP_DIR}/include)
     find_cublasmp_version(CUBLASMP_VERSION CUBLASMP_INCLUDE_DIR ${CUBLASMP_DIR})
     find_library(CUBLASMP_LIB
@@ -782,12 +777,11 @@ if (NVTE_WITH_CUSOLVERMP)
     endif()
 endif()
 
-if (NVTE_WITH_FLUX)
+if (NVTE_WITH_CUBLASMP AND USE_ROCM)
   message(STATUS "Building with Flux: FLUX_ROOT=${FLUX_ROOT}")
   if (NOT FLUX_ROOT)
-    message(FATAL_ERROR "NVTE_WITH_FLUX requires FLUX_ROOT to be set.")
+    message(FATAL_ERROR "ROCm comm+GEMM requires FLUX_ROOT to be set.")
   endif()
-  target_compile_definitions(transformer_engine PRIVATE NVTE_WITH_FLUX)
   # ProcessGroupNCCL.hpp only declares c10d::ProcessGroupNCCL when PyTorch was built with
   # USE_C10D_NCCL.  Flux builds link Torch manually (not via find_package) to avoid HIP
   # interface compile flags, so we must define this macro for TE translation units.
@@ -809,81 +803,37 @@ if (NVTE_WITH_FLUX)
   # from Python and link the shared libs directly (-l flags), which carry no
   # compile-option side-effects.
   execute_process(
-    COMMAND ${Python_EXECUTABLE} -c
-      "import torch, os; d = os.path.dirname(torch.__file__); print(os.path.join(d, 'include'))"
-    OUTPUT_VARIABLE _TORCH_INC_DIR OUTPUT_STRIP_TRAILING_WHITESPACE)
-  execute_process(
-    COMMAND ${Python_EXECUTABLE} -c
-      "import torch, os; d = os.path.dirname(torch.__file__); print(os.path.join(d, 'include', 'torch', 'csrc', 'api', 'include'))"
-    OUTPUT_VARIABLE _TORCH_API_INC_DIR OUTPUT_STRIP_TRAILING_WHITESPACE)
-  execute_process(
-    COMMAND ${Python_EXECUTABLE} -c
-      "import torch, os; print(os.path.join(os.path.dirname(torch.__file__), 'lib'))"
-    OUTPUT_VARIABLE _TORCH_LIB_DIR OUTPUT_STRIP_TRAILING_WHITESPACE)
+    COMMAND ${Python_EXECUTABLE} -c "import torch, os; print(os.path.dirname(torch.__file__))"
+    OUTPUT_VARIABLE _TORCH_ROOT OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
+  set(_TORCH_INC_DIR "${_TORCH_ROOT}/include")
+  set(_TORCH_API_INC_DIR "${_TORCH_INC_DIR}/torch/csrc/api/include")
+  set(_TORCH_LIB_DIR "${_TORCH_ROOT}/lib")
 
   if (EXISTS "${_TORCH_INC_DIR}" AND EXISTS "${_TORCH_LIB_DIR}")
-    message(STATUS "NVTE_WITH_FLUX: Torch include=${_TORCH_INC_DIR}  lib=${_TORCH_LIB_DIR}")
+    message(STATUS "ROCm comm+GEMM: Torch include=${_TORCH_INC_DIR}  lib=${_TORCH_LIB_DIR}")
     target_include_directories(transformer_engine PRIVATE
                                "${_TORCH_INC_DIR}" "${_TORCH_API_INC_DIR}")
     target_link_directories(transformer_engine PRIVATE "${_TORCH_LIB_DIR}")
     target_link_options(transformer_engine PRIVATE
                         "LINKER:-rpath,${_TORCH_LIB_DIR}")
-    if (USE_ROCM)
-      target_link_libraries(transformer_engine PRIVATE
-                            -ltorch -ltorch_hip -ltorch_cpu -lc10 -lc10_hip)
-    else()
-      target_link_libraries(transformer_engine PRIVATE
-                            -ltorch -ltorch_cuda -ltorch_cpu -lc10 -lc10_cuda)
-    endif()
+    target_link_libraries(transformer_engine PRIVATE
+                          -ltorch -ltorch_hip -ltorch_cpu -lc10 -lc10_hip)
   else()
-    message(FATAL_ERROR "NVTE_WITH_FLUX requires PyTorch but could not locate "
+    message(FATAL_ERROR "ROCm comm+GEMM requires PyTorch but could not locate "
                         "torch include/lib dirs via Python (got inc=${_TORCH_INC_DIR} "
                         "lib=${_TORCH_LIB_DIR}).")
   endif()
 
-  # ---- Link libflux_cuda.so directly into libtransformer_engine.so ----
-  # bytedance::flux::AGGemm / GemmRS symbols come from libflux_cuda.so (the pure
-  # C++ flux runtime, NOT flux_ths_pybind.so).  flux_ths_pybind.so is a Python
-  # extension that depends on libtorch_python and the Python C API; linking it
-  # would drag Python into every pure-C++ consumer of TE.  libflux_cuda.so has
-  # no such Python-C-API dependency, so it's safe to record as DT_NEEDED of TE.
-  # With this, the Python preload in transformer_engine/common/__init__.py
-  # (_preload_flux_dependencies) becomes a defensive fallback rather than the
-  # primary resolution mechanism.
-  execute_process(
-    COMMAND ${Python_EXECUTABLE} -c
-      "import importlib.util, os; s = importlib.util.find_spec('flux'); print(os.path.join(os.path.dirname(s.origin), 'lib') if s else '')"
-    OUTPUT_VARIABLE _FLUX_LIB_DIR
-    OUTPUT_STRIP_TRAILING_WHITESPACE)
-  find_library(_FLUX_RUNTIME_LIB
-    NAMES flux_cuda
-    PATHS "${_FLUX_LIB_DIR}"
-    NO_DEFAULT_PATH)
-  if (NOT _FLUX_RUNTIME_LIB)
-    find_library(_FLUX_RUNTIME_LIB NAMES flux_cuda)
-  endif()
-  if (NOT _FLUX_RUNTIME_LIB)
-    message(FATAL_ERROR "NVTE_WITH_FLUX requires libflux_cuda.so but could not "
-                        "locate it via Python `flux` package (_FLUX_LIB_DIR="
-                        "${_FLUX_LIB_DIR}) nor standard system paths.")
-  endif()
-  message(STATUS "NVTE_WITH_FLUX: libflux_cuda.so = ${_FLUX_RUNTIME_LIB}")
+  # Keep the runtime and headers from the same installation selected by setup.py.
+  unset(_FLUX_RUNTIME_LIB CACHE)
+  find_library(_FLUX_RUNTIME_LIB NAMES libflux_cuda.so
+               PATHS "${FLUX_ROOT}/lib" "${FLUX_ROOT}/lib64"
+               NO_DEFAULT_PATH NO_CACHE REQUIRED)
+  message(STATUS "ROCm comm+GEMM: libflux_cuda.so = ${_FLUX_RUNTIME_LIB}")
   target_link_libraries(transformer_engine PRIVATE "${_FLUX_RUNTIME_LIB}")
-  if (_FLUX_LIB_DIR AND EXISTS "${_FLUX_LIB_DIR}")
-    target_link_options(transformer_engine PRIVATE "LINKER:-rpath,${_FLUX_LIB_DIR}")
-  endif()
-
-  # NOTE: we intentionally still do NOT link flux_ths_pybind.so.
-  # That .so is a Python extension that references the Python C API; placing it
-  # in DT_NEEDED would force every consumer of libtransformer_engine.so
-  # (including pure-C++ test binaries) to transitively load Python — causing
-  # "undefined symbol: PyByteArray_Type".  All flux symbols TE actually
-  # references (bytedance::flux::AGGemm / GemmRS) live in libflux_cuda.so
-  # linked above.
+  get_filename_component(_FLUX_LIB_DIR "${_FLUX_RUNTIME_LIB}" DIRECTORY)
+  target_link_options(transformer_engine PRIVATE "LINKER:-rpath,${_FLUX_LIB_DIR}")
   target_link_libraries(transformer_engine PRIVATE dl)
-  if (FLUX_THS_SO)
-    message(STATUS "Flux pybind .so (Python-side preload helper, NOT linked): ${FLUX_THS_SO}")
-  endif()
 endif()
 
 if (USE_CUDA)

@@ -30,7 +30,7 @@ CommOverlapHelper::CommOverlapHelper() {
 
 CommOverlapHelper::CommOverlapHelper(c10d::ProcessGroup *world_group,
                                      std::optional<c10d::ProcessGroup *> intra_domain_group) {
-#ifndef NVTE_UB_WITH_MPI
+#if !defined(NVTE_UB_WITH_MPI) || (defined(USE_ROCM) && defined(NVTE_WITH_CUBLASMP))
   torch_pgs.insert({"world", world_group});
   myrank = torch_pgs["world"]->getRank();
   numranks = torch_pgs["world"]->getSize();
@@ -39,7 +39,13 @@ CommOverlapHelper::CommOverlapHelper(c10d::ProcessGroup *world_group,
 
   if (intra_domain_group.has_value()) {
     // Get local rank on node and number of local ranks
-    NVTE_CHECK(intra_domain_group.value()->getBackendType() == backend,
+    const auto intra_backend = intra_domain_group.value()->getBackendType();
+    bool compatible = intra_backend == backend;
+#if defined(USE_ROCM) && defined(NVTE_WITH_CUBLASMP)
+    // Flux uses only the GPU TP group; WORLD may be a CPU process group.
+    compatible |= intra_backend == c10d::ProcessGroup::BackendType::NCCL;
+#endif
+    NVTE_CHECK(compatible,
                "Internal TE error: Intra-node group must be on the same backend (%s) as the world ",
                "group!", torch_pgs["world"]->getBackendName());
     torch_pgs.insert({"intra", intra_domain_group.value()});
@@ -71,7 +77,7 @@ CommOverlapHelper::CommOverlapHelper(c10d::ProcessGroup *world_group,
 
   initialized = true;
 
-#ifdef NVTE_WITH_CUBLASMP
+#if defined(NVTE_WITH_CUBLASMP) && !defined(USE_ROCM)
   // Initialize world NCCL communicator via ncclCommInitRank (one GPU per process under torchrun)
   ncclUniqueId nccl_world_id;
   if (myrank == 0) {
@@ -157,11 +163,17 @@ void CommOverlapHelper::ub_allgather(void *globaldata, size_t globalbytes, void 
   auto localtensor =
       torch::from_blob(localdata, {static_cast<int64_t>(localbytes / sizeof(uint8_t))},
                        at::device(torch::kCPU).dtype(torch::kUInt8));
-  auto localtmp = (backend_is_nccl) ? localtensor.cuda() : localtensor;
+#if defined(USE_ROCM) && defined(NVTE_WITH_CUBLASMP)
+  const bool use_gpu =
+      torch_pgs.at(group)->getBackendType() == c10d::ProcessGroup::BackendType::NCCL;
+#else
+  const bool use_gpu = backend_is_nccl;
+#endif
+  auto localtmp = use_gpu ? localtensor.cuda() : localtensor;
   auto globaltensor =
       torch::from_blob(globaldata, {static_cast<int64_t>(globalbytes / sizeof(uint8_t))},
                        at::device(torch::kCPU).dtype(torch::kUInt8));
-  auto globaltmp = (backend_is_nccl) ? globaltensor.cuda() : globaltensor;
+  auto globaltmp = use_gpu ? globaltensor.cuda() : globaltensor;
 
   std::vector<std::vector<torch::Tensor>> globalchunks = {
       globaltmp.chunk(torch_pgs[group]->getSize())};
@@ -169,7 +181,7 @@ void CommOverlapHelper::ub_allgather(void *globaldata, size_t globalbytes, void 
   auto work = torch_pgs[group]->allgather(globalchunks, localchunk);
   work->wait();
 
-  if (backend_is_nccl) {
+  if (use_gpu) {
     globaltensor.copy_(globaltmp.cpu());
     globaltmp = torch::Tensor();
     localtmp = torch::Tensor();
@@ -192,8 +204,17 @@ void CommOverlapHelper::ub_barrier(ExtComm group) {
 #endif
 }
 
+#if defined(USE_ROCM) && defined(NVTE_WITH_CUBLASMP)
+c10d::ProcessGroup *CommOverlapHelper::get_flux_group() const {
+  NVTE_CHECK(initialized && torch_pgs.at("intra")->getBackendType() ==
+                                c10d::ProcessGroup::BackendType::NCCL,
+             "Flux requires a GPU TP process group.");
+  return torch_pgs.at("intra");
+}
+#endif
+
 CommOverlapHelper::NcclCommSharedPtr CommOverlapHelper::get_nccl_comm(std::string comm_name) {
-#ifdef NVTE_WITH_CUBLASMP
+#if defined(NVTE_WITH_CUBLASMP) && !defined(USE_ROCM)
   NVTE_CHECK(initialized, "Internal TE error: tex.CommOverlapHelper() is not initialized ",
              "with valid process groups!");
   auto it = nccl_comms.find(comm_name);
@@ -312,13 +333,19 @@ void cublasmp_capture_warmup(te::CommOverlapCore *core, int tp_size, te::CommOve
 CommOverlap::CommOverlap(CommOverlapHelper *helper, int tp_rank, int tp_size,
                          te::CommOverlapType comm_type, const std::vector<size_t> &buffer_shape,
                          at::ScalarType buffer_dtype, int num_comm_sm, bool atomic_gemm)
+#if defined(USE_ROCM) && defined(NVTE_WITH_CUBLASMP)
+    : te::CommOverlapBase(helper->get_flux_group(), tp_rank, tp_size, num_comm_sm, atomic_gemm) {
+#else
     : te::CommOverlapBase(helper->get_nccl_comm("intra").get(), tp_rank, tp_size, num_comm_sm,
                           atomic_gemm),
       _nccl_comm(helper->get_nccl_comm("intra")) {
+#endif
   // buffer_dtype is unused on this path (the warmup runs in BF16); kept in
   // the signature for API symmetry with the non-cuBLASMp ctor.
   (void)buffer_dtype;
+#ifndef USE_ROCM
   cublasmp_capture_warmup(this, tp_size, comm_type, buffer_shape);
+#endif
 }
 
 /*
@@ -424,12 +451,18 @@ CommOverlapP2P::CommOverlapP2P(CommOverlapHelper *helper, int tp_rank, int tp_si
                                te::CommOverlapType comm_type,
                                const std::vector<size_t> &buffer_shape, at::ScalarType buffer_dtype,
                                int num_comm_sm, bool atomic_gemm)
+#if defined(USE_ROCM) && defined(NVTE_WITH_CUBLASMP)
+    : te::CommOverlapP2PBase(helper->get_flux_group(), tp_rank, tp_size, num_comm_sm, atomic_gemm) {
+#else
     : te::CommOverlapP2PBase(helper->get_nccl_comm("intra").get(), tp_rank, tp_size, num_comm_sm,
                              atomic_gemm),
       _nccl_comm(helper->get_nccl_comm("intra")) {
+#endif
   // See CommOverlap constructor for the buffer_dtype rationale.
   (void)buffer_dtype;
+#ifndef USE_ROCM
   cublasmp_capture_warmup(this, tp_size, comm_type, buffer_shape);
+#endif
 }
 
 /*

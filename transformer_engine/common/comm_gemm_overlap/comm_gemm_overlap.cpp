@@ -14,6 +14,10 @@
 #include <transformer_engine/gemm.h>
 #include <transformer_engine/transformer_engine.h>
 
+#if defined(USE_ROCM) && defined(NVTE_WITH_CUBLASMP)
+#include <transformer_engine/flux_comm_gemm.h>
+#endif
+
 #include <cassert>
 #include <numeric>
 
@@ -99,14 +103,24 @@ CommOverlapCore::CommOverlapCore(int myrank, int numranks, int mylocal, int numl
              num_comm_sm, set_sm_margin, use_ce, atomic_gemm);
 }
 
+#if defined(USE_ROCM) && defined(NVTE_WITH_CUBLASMP)
+// Constructor for the ROCm Flux backend
+CommOverlapCore::CommOverlapCore(c10d::ProcessGroup *process_group, int tp_rank, int tp_size,
+                                 int num_comm_sm, bool is_p2p, bool atomic_gemm) {
+#else
 // Constructor for cuBLASMp backend
 CommOverlapCore::CommOverlapCore(ncclComm_t nccl_comm_ptr, int tp_rank, int tp_size,
                                  int num_comm_sm, bool is_p2p, bool atomic_gemm) {
+#endif
   NVTE_CHECK(
       nvte_built_with_cublasmp(),
-      "Comm+GEMM overlap with cuBLASMp backend requires TE to be built with NVTE_WITH_CUBLASMP=1.");
+      "Comm+GEMM overlap requires TE to be built with cuBLASMp or ROCm Flux support.");
   _with_cublasmp = true;
+#if defined(USE_ROCM) && defined(NVTE_WITH_CUBLASMP)
+  _cublasmp_ctx = create_flux_overlap_ctx(process_group, tp_size, tp_rank);
+#else
   _cublasmp_ctx = nvte_comm_gemm_ctx_create(nccl_comm_ptr, tp_size, tp_rank);
+#endif
 
   _tp_id = tp_rank;
   _tp_size = tp_size;

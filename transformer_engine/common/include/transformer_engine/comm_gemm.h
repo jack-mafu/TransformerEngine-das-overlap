@@ -60,6 +60,12 @@ NVTECommGemmCtx* nvte_comm_gemm_ctx_create(ncclComm_t comm, int nranks, int rank
  */
 void nvte_comm_gemm_ctx_destroy(NVTECommGemmCtx* ctx);
 
+#ifdef USE_ROCM
+/*! Release cached communication resources owned by TE. Call on all ranks
+ *  after destroying all contexts and before MPI/runtime finalization. */
+void nvte_comm_gemm_finalize(void);
+#endif
+
 /*! \brief Perform AllGather communication followed by GEMM
  *
  *  Gathers distributed data from all ranks, then computes matrix multiplication.

@@ -27,6 +27,10 @@
  */
 bool nvte_built_with_cublasmp();
 
+#if defined(USE_ROCM) && defined(NVTE_WITH_CUBLASMP)
+namespace c10d { class ProcessGroup; }
+#endif
+
 namespace transformer_engine {
 
 /* \brief Check if Userbufers bootstraps with direct calls to MPI collectives.
@@ -96,9 +100,15 @@ class CommOverlapCore {
                   int comm_priority, int num_comm_sm, bool set_sm_margin, bool use_ce,
                   bool atomic_gemm);
 
+#if defined(USE_ROCM) && defined(NVTE_WITH_CUBLASMP)
+  // Constructor for the ROCm Flux backend.
+  CommOverlapCore(c10d::ProcessGroup *process_group, int tp_rank, int tp_size, int num_comm_sm,
+                  bool is_p2p, bool atomic_gemm);
+#else
   // Constructor for cuBLASMp backend
-  CommOverlapCore(ncclComm_t nccl_comm_ptr, int tp_rank, int tp_size, int num_comm_sm, bool is_p2p,
-                  bool atomic_gemm);
+  CommOverlapCore(ncclComm_t nccl_comm_ptr, int tp_rank, int tp_size, int num_comm_sm,
+                  bool is_p2p, bool atomic_gemm);
+#endif
 
   virtual ~CommOverlapCore();
 
@@ -201,10 +211,17 @@ class CommOverlapBase : public CommOverlapCore {
                   bool set_sm_margin = true, bool atomic_gemm = false,
                   bool rs_overlap_first_gemm = false);
 
+#if defined(USE_ROCM) && defined(NVTE_WITH_CUBLASMP)
+  // Constructor for the ROCm Flux backend
+  CommOverlapBase(c10d::ProcessGroup *process_group, int tp_rank, int tp_size,
+                  int num_comm_sm = 16, bool atomic_gemm = false)
+      : CommOverlapCore(process_group, tp_rank, tp_size, num_comm_sm, false, atomic_gemm) {}
+#else
   // Constructor for cuBLASMp backend
   CommOverlapBase(ncclComm_t nccl_comm_ptr, int tp_rank, int tp_size, int num_comm_sm = 16,
                   bool atomic_gemm = false)
       : CommOverlapCore(nccl_comm_ptr, tp_rank, tp_size, num_comm_sm, false, atomic_gemm) {}
+#endif
 
   virtual ~CommOverlapBase();
 
@@ -289,10 +306,17 @@ class CommOverlapP2PBase : public CommOverlapCore {
                      int num_comm_sm = 1, bool set_sm_margin = false, bool use_ce = true,
                      bool atomic_gemm = false, bool aggregate = false);
 
+#if defined(USE_ROCM) && defined(NVTE_WITH_CUBLASMP)
+  // Constructor for the ROCm Flux backend
+  CommOverlapP2PBase(c10d::ProcessGroup *process_group, int tp_rank, int tp_size,
+                     int num_comm_sm = 1, bool atomic_gemm = false)
+      : CommOverlapCore(process_group, tp_rank, tp_size, num_comm_sm, true, atomic_gemm) {}
+#else
   // Constructor for cuBLASMp backend
   CommOverlapP2PBase(ncclComm_t nccl_comm_ptr, int tp_rank, int tp_size, int num_comm_sm = 1,
                      bool atomic_gemm = false)
       : CommOverlapCore(nccl_comm_ptr, tp_rank, tp_size, num_comm_sm, true, atomic_gemm) {}
+#endif
 
   virtual ~CommOverlapP2PBase();
 

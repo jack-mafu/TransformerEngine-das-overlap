@@ -22,8 +22,9 @@
 
 #include <ATen/ATen.h>
 #include <c10/core/ScalarType.h>
-#include <c10/cuda/CUDACachingAllocator.h>
+#include <c10/cuda/CUDAGuard.h>
 #include <torch/torch.h>
+#include <torch/csrc/distributed/c10d/ProcessGroup.hpp>
 #if __has_include(<interface/ag_gemm_interface.h>)
 #include <interface/ag_gemm_interface.h>
 #include <interface/gemm_rs_interface.h>
@@ -34,7 +35,12 @@
 #error "Flux C++ headers not found (expected interface/ag_gemm_interface.h or ag_gemm_interface.h)."
 #endif
 
+#include <list>
+#include <map>
 #include <memory>
+#include <mutex>
+#include <type_traits>
+#include <tuple>
 #include <vector>
 
 namespace transformer_engine {
@@ -58,64 +64,6 @@ c10::ScalarType te_dtype_to_torch_scalar(DType dt) {
   }
 }
 
-torch::Tensor rowwise_nvte_to_torch(const Tensor *t) {
-  NVTE_CHECK(t != nullptr && t->has_data(), "Flux: invalid or empty tensor.");
-  const auto &st = t->data;
-  NVTE_CHECK(st.shape.size() == 2, "Flux path expects 2-D rowwise tensors.");
-  int dev = cuda::current_device();
-  cudaPointerAttributes attr{};
-  cudaError_t attr_err = cudaPointerGetAttributes(&attr, st.dptr);
-  if (attr_err == cudaSuccess) {
-#if CUDART_VERSION >= 10000
-    if (attr.type == cudaMemoryTypeDevice) {
-      dev = attr.device;
-    }
-#else
-    if (attr.memoryType == cudaMemoryTypeDevice) {
-      dev = attr.device;
-    }
-#endif
-  } else {
-    (void)cudaGetLastError();  // clear sticky error when pointer attrs are unavailable
-  }
-  return torch::from_blob(
-      st.dptr,
-      {static_cast<int64_t>(st.shape[0]), static_cast<int64_t>(st.shape[1])},
-      torch::TensorOptions().dtype(te_dtype_to_torch_scalar(st.dtype)).device(at::kCUDA, dev));
-}
-
-c10::optional<torch::Tensor> optional_bias(const Tensor *bias_tensor) {
-  if (bias_tensor == nullptr || !bias_tensor->has_data()) {
-    return c10::nullopt;
-  }
-  const auto &st = bias_tensor->data;
-  NVTE_CHECK(st.shape.size() == 1 || st.shape.size() == 2, "Flux: bias must be 1-D or 2-D.");
-  int dev = cuda::current_device();
-  cudaPointerAttributes attr{};
-  cudaError_t attr_err = cudaPointerGetAttributes(&attr, st.dptr);
-  if (attr_err == cudaSuccess) {
-#if CUDART_VERSION >= 10000
-    if (attr.type == cudaMemoryTypeDevice) {
-      dev = attr.device;
-    }
-#else
-    if (attr.memoryType == cudaMemoryTypeDevice) {
-      dev = attr.device;
-    }
-#endif
-  } else {
-    (void)cudaGetLastError();  // clear sticky error when pointer attrs are unavailable
-  }
-  auto opt =
-      torch::TensorOptions().dtype(te_dtype_to_torch_scalar(st.dtype)).device(at::kCUDA, dev);
-  if (st.shape.size() == 1) {
-    // Flux AG/RS runtime checks require 2-D bias; treat 1-D as row-bias [1, N].
-    return torch::from_blob(st.dptr, {1, static_cast<int64_t>(st.shape[0])}, opt);
-  }
-  return torch::from_blob(
-      st.dptr, {static_cast<int64_t>(st.shape[0]), static_cast<int64_t>(st.shape[1])}, opt);
-}
-
 int resolve_ptr_device(const void *ptr) {
   int dev = cuda::current_device();
   cudaPointerAttributes attr{};
@@ -136,8 +84,18 @@ int resolve_ptr_device(const void *ptr) {
   return dev;
 }
 
+torch::Tensor rowwise_nvte_to_torch(const Tensor *t) {
+  NVTE_CHECK(t != nullptr && t->has_data(), "Flux: invalid or empty tensor.");
+  const auto &st = t->data;
+  NVTE_CHECK(st.shape.size() >= 2, "Flux path expects tensors with at least 2 dimensions.");
+  const int dev = resolve_ptr_device(st.dptr);
+  return torch::from_blob(
+      st.dptr,
+      {static_cast<int64_t>(t->flat_first_dim()), static_cast<int64_t>(t->flat_last_dim())},
+      torch::TensorOptions().dtype(te_dtype_to_torch_scalar(st.dtype)).device(at::kCUDA, dev));
+}
+
 // Matches flux/test/test_ag_kernel_fp8.py: PerTensor=1, PerChannel=2.
-constexpr int kFluxQuantPerTensor = 1;
 constexpr int kFluxQuantPerChannel = 2;
 
 bytedance::flux::FluxQuantMode to_flux_quant_mode(int quant_mode) {
@@ -160,13 +118,54 @@ c10::optional<torch::Tensor> optional_fp32_scale(const float *scale_ptr,
       torch::TensorOptions().dtype(torch::kFloat32).device(at::kCUDA, dev));
 }
 
-void check_unsupported_flags(bool grad, bool accumulate, const Tensor *pre_act) {
-  NVTE_CHECK(!grad, "Flux AG/RS: grad path not implemented.");
-  NVTE_CHECK(!accumulate, "Flux AG/RS: accumulate not implemented.");
-  if (pre_act != nullptr && pre_act->has_data()) {
-    NVTE_ERROR("Flux AG/RS: pre_act_out / GELU epilogue not implemented.");
-  }
+// gfx938 Flux FP8 kernels store FP16 bits. RS must also reduce in FP16;
+// passing BF16 here would reinterpret the partial results before reduction.
+c10::ScalarType flux_output_dtype(const Tensor *input, const Tensor *output) {
+  if (!is_fp8_dtype(input->data.dtype)) return te_dtype_to_torch_scalar(output->data.dtype);
+  NVTE_CHECK(output->data.dtype == DType::kFloat16 || output->data.dtype == DType::kBFloat16,
+             "Flux FP8 AG/RS requires FP16 or BF16 output.");
+  return at::kHalf;
 }
+
+// Flux only accepts an empty bias. Run the forward epilogue on the same
+// execution stream, after the collective and before handing back the result.
+struct ForwardEpilogue {
+  Tensor *bias;
+  Tensor *aux;
+
+  ForwardEpilogue(Tensor *b, Tensor *a, const Tensor *out, bool grad, bool accumulate)
+      : bias(b && b->has_data() ? b : nullptr), aux(a && a->has_data() ? a : nullptr) {
+    NVTE_CHECK(!accumulate, "Flux AG/RS: accumulate not implemented.");
+    if (!bias && !aux) return;
+    NVTE_CHECK(!grad, "Flux AG/RS: backward epilogue not implemented.");
+    const auto dtype = out->data.dtype;
+    NVTE_CHECK(dtype == DType::kFloat16 || dtype == DType::kBFloat16,
+               "Flux forward epilogue requires FP16 or BF16 output.");
+    if (bias) {
+      NVTE_CHECK(bias->data.dtype == dtype && bias->numel() == out->flat_last_dim(),
+                 "Expected one bias value per local output feature, matching output dtype.");
+    }
+    if (aux) {
+      NVTE_CHECK(aux->data.dtype == dtype && aux->data.shape == out->data.shape &&
+                     aux->data.dptr != out->data.dptr,
+                 "GELU auxiliary output must be a distinct tensor matching the output.");
+    }
+  }
+
+  void apply(torch::Tensor &output) const {
+    if (!bias && !aux) return;
+    auto values = output.to(at::kFloat);
+    if (bias) {
+      auto row = torch::from_blob(bias->data.dptr, {output.size(1)}, output.options());
+      values.add_(row);
+    }
+    if (aux) {
+      rowwise_nvte_to_torch(aux).copy_(values);
+      at::gelu_(values, "tanh");
+    }
+    output.copy_(values);
+  }
+};
 
 }  // namespace
 
@@ -174,22 +173,106 @@ struct NVTEFluxCommGemmCtx {
   c10::intrusive_ptr<c10d::ProcessGroup> process_group;
   int32_t nnodes = 1;
   int world_size = 1;
+  c10::DeviceIndex device;
+  cudaStream_t stream;  // Execution stream owned by the enclosing context.
+  using Event = std::unique_ptr<std::remove_pointer_t<cudaEvent_t>, decltype(&cudaEventDestroy)>;
+  struct Events {
+    Event input_ready;
+    Event output_ready;
+    bool output_recorded = false;
+  };
+  struct CachedAG {
+    std::unique_ptr<bytedance::flux::AGGemm> operation;
+    bool needs_drain = false;
+  };
+  std::list<Events> submissions;
+  std::mutex submission_mutex;
+  using OperatorKey = std::tuple<int64_t, int64_t, int64_t, int, int, int, int>;
+  std::map<OperatorKey, CachedAG> ag_operators;
+  std::map<OperatorKey, std::unique_ptr<bytedance::flux::GemmRS>> rs_operators;
 };
 
+namespace {
+
+NVTEFluxCommGemmCtx::Event make_flux_event() {
+  cudaEvent_t event = nullptr;
+  NVTE_CHECK_CUDA(cudaEventCreateWithFlags(&event, cudaEventDisableTiming));
+  return {event, cudaEventDestroy};
+}
+
+NVTEFluxCommGemmCtx::Events &get_submission_events(NVTEFluxCommGemmCtx &ctx) {
+  // HIP leaves re-recording a pending event undefined. Reuse the oldest pair only after
+  // its output marker (and therefore its input marker) has completed.
+  auto &submissions = ctx.submissions;
+  if (!submissions.empty() && submissions.front().output_recorded) {
+    const auto status = cudaEventQuery(submissions.front().output_ready.get());
+    if (status == cudaSuccess) {
+      submissions.splice(submissions.end(), submissions, submissions.begin());
+      submissions.back().output_recorded = false;
+      return submissions.back();
+    }
+    if (status != cudaErrorNotReady) {
+      NVTE_CHECK_CUDA(status);
+    }
+  }
+  submissions.push_back({make_flux_event(), make_flux_event(), false});
+  return submissions.back();
+}
+
+template <typename Submit>
+void submit_flux(NVTEFluxCommGemmCtx &ctx, cudaStream_t caller_stream, Submit submit) {
+  // Flux captures the Torch current stream at construction and keeps using it
+  // on reuse. Submit construction and forward under the same stream guard.
+  std::lock_guard<std::mutex> lock(ctx.submission_mutex);
+  const c10::cuda::CUDAStreamGuard guard(ctx.stream
+      ? c10::cuda::getStreamFromExternal(ctx.stream, ctx.device)
+      : c10::cuda::getDefaultCUDAStream(ctx.device));
+  if (caller_stream == ctx.stream) {
+    submit();
+    return;
+  }
+  auto &events = get_submission_events(ctx);
+  NVTE_CHECK_CUDA(cudaEventRecord(events.input_ready.get(), caller_stream));
+  NVTE_CHECK_CUDA(cudaStreamWaitEvent(ctx.stream, events.input_ready.get(), 0));
+
+  try {
+    submit();
+  } catch (...) {
+    // Preserve ordering for any work submitted before the exception.
+    if (cudaEventRecord(events.output_ready.get(), ctx.stream) == cudaSuccess) {
+      events.output_recorded = true;
+      (void)cudaStreamWaitEvent(caller_stream, events.output_ready.get(), 0);
+    }
+    throw;
+  }
+  NVTE_CHECK_CUDA(cudaEventRecord(events.output_ready.get(), ctx.stream));
+  events.output_recorded = true;
+  NVTE_CHECK_CUDA(cudaStreamWaitEvent(caller_stream, events.output_ready.get(), 0));
+}
+
+}  // namespace
+
 NVTEFluxCommGemmCtx *nvte_flux_comm_gemm_ctx_create(
-    c10::intrusive_ptr<c10d::ProcessGroup> process_group, int32_t nnodes) {
+    c10::intrusive_ptr<c10d::ProcessGroup> process_group, int32_t nnodes, cudaStream_t stream) {
   NVTE_API_CALL(nvte_flux_comm_gemm_ctx_create);
   NVTE_CHECK(process_group != nullptr, "Flux: process_group is null.");
-  auto *ctx = new NVTEFluxCommGemmCtx;
+  auto ctx = std::make_unique<NVTEFluxCommGemmCtx>();
   ctx->process_group = std::move(process_group);
   ctx->nnodes = nnodes;
   ctx->world_size = ctx->process_group->getSize();
   NVTE_CHECK(ctx->world_size > 0, "Flux: invalid world_size.");
-  return ctx;
+  ctx->device = static_cast<c10::DeviceIndex>(cuda::current_device());
+  ctx->stream = stream;
+  return ctx.release();
 }
 
 void nvte_flux_comm_gemm_ctx_destroy(NVTEFluxCommGemmCtx *ctx) {
   NVTE_API_CALL(nvte_flux_comm_gemm_ctx_destroy);
+  const c10::cuda::CUDAStreamGuard guard(ctx->stream
+      ? c10::cuda::getStreamFromExternal(ctx->stream, ctx->device)
+      : c10::cuda::getDefaultCUDAStream(ctx->device));
+  // Cached operators own IPC buffers used by in-flight GPU work.
+  NVTE_CHECK_CUDA(cudaStreamSynchronize(ctx->stream));
   delete ctx;
 }
 
@@ -202,10 +285,7 @@ void nvte_flux_all_gather_gemm(NVTEFluxCommGemmCtx *ctx, int64_t m, int64_t n, i
                                int quant_mode) {
   NVTE_API_CALL(nvte_flux_all_gather_gemm);
   NVTE_CHECK(ctx != nullptr, "Flux: null context.");
-  check_unsupported_flags(grad, accumulate, convertNVTETensor(pre_act_out));
-  NVTE_CHECK(!transa,
-             "Flux AG: transa must be false; caller must provide A in the physical layout "
-             "expected by Flux (see flux_comm_gemm.cpp shape checks).");
+
 
   NVTE_CHECK(m % ctx->world_size == 0 && n % ctx->world_size == 0,
              "Flux AG: m and n must divide world_size (matching cpp_test partitioning).");
@@ -213,78 +293,71 @@ void nvte_flux_all_gather_gemm(NVTEFluxCommGemmCtx *ctx, int64_t m, int64_t n, i
   Tensor *at = convertNVTETensorCheck(a);
   Tensor *bt = convertNVTETensorCheck(b);
   Tensor *dt = convertNVTETensorCheck(d);
-  Tensor *bias_t = convertNVTETensor(bias);
+  const ForwardEpilogue epilogue(convertNVTETensor(bias), convertNVTETensor(pre_act_out),
+                                  dt, grad, accumulate);
 
   const int64_t m_rank = m / ctx->world_size;
   const int64_t n_rank = n / ctx->world_size;
-  NVTE_CHECK(at->data.shape[0] == static_cast<size_t>(m_rank) && at->data.shape[1] == static_cast<size_t>(k),
+  NVTE_CHECK(at->flat_first_dim() == static_cast<size_t>(transa ? k : m_rank) &&
+                 at->flat_last_dim() == static_cast<size_t>(transa ? m_rank : k),
              "Flux AG: expected a shape (m/world_size, k).");
   if (transb) {
     // transpose_weight=true → Flux reads B as [K, N_rank] row-major
-    NVTE_CHECK(bt->data.shape[0] == static_cast<size_t>(k) && bt->data.shape[1] == static_cast<size_t>(n_rank),
+    NVTE_CHECK(bt->flat_first_dim() == static_cast<size_t>(k) &&
+                   bt->flat_last_dim() == static_cast<size_t>(n_rank),
                "Flux AG: expected b shape (k, n/world_size) when transb=true.");
   } else {
-    NVTE_CHECK(bt->data.shape[0] == static_cast<size_t>(n_rank) && bt->data.shape[1] == static_cast<size_t>(k),
+    NVTE_CHECK(bt->flat_first_dim() == static_cast<size_t>(n_rank) &&
+                   bt->flat_last_dim() == static_cast<size_t>(k),
                "Flux AG: expected b shape (n/world_size, k) when transb=false.");
   }
-  NVTE_CHECK(dt->data.shape[0] == static_cast<size_t>(m) && dt->data.shape[1] == static_cast<size_t>(n_rank),
+  NVTE_CHECK(dt->flat_first_dim() == static_cast<size_t>(m) &&
+                 dt->flat_last_dim() == static_cast<size_t>(n_rank),
              "Flux AG: expected d shape (m, n/world_size).");
 
-  const bool fp8_in = is_fp8_dtype(at->data.dtype);
-  NVTE_CHECK(is_fp8_dtype(bt->data.dtype) == fp8_in,
-             "Flux AG: input and weight must both be FP8 or both non-FP8.");
-  if (fp8_in) {
-    // FP8 forbids transpose_weight=true (flux/src/ag_gemm/ag_gemm.cpp). Callers must use
-    // transb=false and the matching weight layout; tests remap TN via BNN slicing instead.
-    NVTE_CHECK(!transb, "Flux AG FP8: transb must be false (transpose_weight forbidden for FP8).");
-    NVTE_CHECK(input_scale != nullptr && weight_scale != nullptr,
-               "Flux AG FP8: input_scale and weight_scale pointers are required.");
-    NVTE_CHECK(quant_mode == kFluxQuantPerTensor || quant_mode == kFluxQuantPerChannel,
-               "Flux AG FP8: quant_mode must be PerTensor (1) or PerChannel (2).");
-  } else {
-    NVTE_CHECK(quant_mode == 0, "Flux AG: quant_mode must be 0 for non-FP8.");
-  }
-
   const c10::ScalarType in_st = te_dtype_to_torch_scalar(at->data.dtype);
-  const c10::ScalarType out_st = te_dtype_to_torch_scalar(dt->data.dtype);
+  const c10::ScalarType out_st = flux_output_dtype(at, dt);
 
-  // Create a new AGGemm instance for each call to avoid state pollution issues.
-  // transpose_weight 由 TE 的 transb 控制：transb=true → transpose_weight=true（NN kernel），
-  // transb=false → transpose_weight=false（TN kernel）。
-  //   * Flux 的 transpose_weight 是 weight buffer 的内存维度顺序标志，不是数学模式开关；
-  //     FP8 严禁 transpose_weight=true（flux/src/ag_gemm/ag_gemm.cpp:243-245），
-  //     因此 FP8 + NT（transb=true）路径会在用例层改用 BNN 切分。
-  //   * wrapper 的契约：输入 weight 必须以 row-major 提供，顺序由 transpose_weight 决定。
-  auto ag_gemm = std::make_unique<bytedance::flux::AGGemm>(
-      ctx->process_group, ctx->nnodes, static_cast<int32_t>(m), static_cast<int32_t>(n_rank),
-      static_cast<int32_t>(k), in_st, out_st,
-      /*transpose_weight=*/transb,
-      false, bytedance::flux::AGGemm::AGRingMode::All2All, false, to_flux_quant_mode(quant_mode));
+  // Keep IPC buffers and signals alive across calls with the same shape.
+  const NVTEFluxCommGemmCtx::OperatorKey key{
+      m, n_rank, k, static_cast<int>(in_st), static_cast<int>(out_st),
+      static_cast<int>(transb), quant_mode};
+  submit_flux(*ctx, main_stream, [&] {
+    auto &ag_gemm = ctx->ag_operators[key];
+    if (!ag_gemm.operation) {
+      ag_gemm.operation = std::make_unique<bytedance::flux::AGGemm>(
+          ctx->process_group, ctx->nnodes, static_cast<int32_t>(m), static_cast<int32_t>(n_rank),
+          static_cast<int32_t>(k), in_st, out_st,
+          /*transpose_weight=*/transb,
+          false, bytedance::flux::AGGemm::AGRingMode::All2All, false,
+          to_flux_quant_mode(quant_mode));
+    } else if (ag_gemm.needs_drain) {
+      // A previous forward threw before it could finish the stream handoff.
+      NVTE_CHECK_CUDA(cudaStreamSynchronize(ctx->stream));
+    }
 
-  auto input_t = rowwise_nvte_to_torch(at);
-  auto weight_t = rowwise_nvte_to_torch(bt);
-  auto output_t = rowwise_nvte_to_torch(dt);
-  c10::optional<torch::Tensor> bias_opt = optional_bias(bias_t);
-  c10::optional<torch::Tensor> input_scale_opt;
-  c10::optional<torch::Tensor> weight_scale_opt;
-  if (quant_mode == kFluxQuantPerChannel) {
-    input_scale_opt = optional_fp32_scale(input_scale, {m_rank, 1});
-    weight_scale_opt = optional_fp32_scale(weight_scale, {1, n_rank});
-  } else {
-    input_scale_opt = optional_fp32_scale(input_scale, {1, 1});
-    weight_scale_opt = optional_fp32_scale(weight_scale, {1, 1});
-  }
-  c10::optional<torch::Tensor> output_scale_opt = optional_fp32_scale(output_scale, {1, 1});
+    auto input_t = rowwise_nvte_to_torch(at);
+    if (transa) input_t = input_t.transpose(0, 1).contiguous();
+    auto weight_t = rowwise_nvte_to_torch(bt);
+    auto output_t = rowwise_nvte_to_torch(dt);
+    const bool cast_output = output_t.scalar_type() != out_st;
+    auto flux_out = cast_output ? torch::empty_like(output_t, output_t.options().dtype(out_st))
+                                : output_t;
+    const bool per_channel = quant_mode == kFluxQuantPerChannel;
+    auto input_scale_opt = optional_fp32_scale(input_scale, {per_channel ? m_rank : 1, 1});
+    auto weight_scale_opt = optional_fp32_scale(weight_scale, {1, per_channel ? n_rank : 1});
+    auto output_scale_opt = optional_fp32_scale(output_scale, {1, 1});
 
-  // Workaround: Empty PyTorch's CUDA cache to force fresh memory allocation.
-  c10::cuda::CUDACachingAllocator::emptyCache();
-
-  ag_gemm->forward(input_t, weight_t, bias_opt, input_scale_opt, weight_scale_opt,
-                   output_scale_opt, false, output_t);
-
-  // AGGemm may use internal streams for communication; wait for all device work before return.
-  NVTE_CHECK_CUDA(cudaDeviceSynchronize());
-  NVTE_CHECK_CUDA(cudaStreamSynchronize(main_stream));
+    // Reuse is ordered by the captured stream through Flux's reset_signals().
+    // This relies on the tested DTK runtime's handling of in-flight event
+    // re-records inside Flux. Revalidate when changing runtime versions.
+    ag_gemm.needs_drain = true;
+    ag_gemm.operation->forward(input_t, weight_t, c10::nullopt, input_scale_opt, weight_scale_opt,
+                               output_scale_opt, false, flux_out);
+    if (cast_output) output_t.copy_(flux_out);
+    ag_gemm.needs_drain = false;
+    epilogue.apply(output_t);
+  });
 }
 
 void nvte_flux_gemm_reduce_scatter(NVTEFluxCommGemmCtx *ctx, int64_t m, int64_t n, int64_t k,
@@ -296,104 +369,88 @@ void nvte_flux_gemm_reduce_scatter(NVTEFluxCommGemmCtx *ctx, int64_t m, int64_t 
                                     int quant_mode) {
   NVTE_API_CALL(nvte_flux_gemm_reduce_scatter);
   NVTE_CHECK(ctx != nullptr, "Flux: null context.");
-  check_unsupported_flags(grad, accumulate, convertNVTETensor(pre_act_out));
-  NVTE_CHECK(!transa,
-             "Flux RS: transa must be false; caller must provide A in the physical layout "
-             "expected by Flux (see flux_comm_gemm.cpp shape checks).");
+
   NVTE_CHECK(k % ctx->world_size == 0,
              "Flux RS: k must divide world_size (matching cpp_test partitioning).");
 
   Tensor *at = convertNVTETensorCheck(a);
   Tensor *bt = convertNVTETensorCheck(b);
   Tensor *dt = convertNVTETensorCheck(d);
-  Tensor *bias_t = convertNVTETensor(bias);
+  const ForwardEpilogue epilogue(convertNVTETensor(bias), convertNVTETensor(pre_act_out),
+                                  dt, grad, accumulate);
 
   const int64_t k_rank = k / ctx->world_size;
   const int64_t m_rank = m / ctx->world_size;
-  NVTE_CHECK(at->data.shape[0] == static_cast<size_t>(m) && at->data.shape[1] == static_cast<size_t>(k_rank),
-             "Flux RS: expected a shape (m, k/world_size).");
+  NVTE_CHECK(at->flat_first_dim() == static_cast<size_t>(transa ? k_rank : m) &&
+                 at->flat_last_dim() == static_cast<size_t>(transa ? m : k_rank),
+             "Flux RS: expected a shape (", m, ", ", k_rank, "), got (",
+             at->flat_first_dim(), ", ", at->flat_last_dim(), "), ndim=",
+             at->data.shape.size(), ", flat=(", at->flat_first_dim(), ", ",
+             at->flat_last_dim(), ").");
   if (transb) {
     // transpose_weight=true → Flux reads B as [K_rank, N] row-major
-    NVTE_CHECK(bt->data.shape[0] == static_cast<size_t>(k_rank) && bt->data.shape[1] == static_cast<size_t>(n),
+    NVTE_CHECK(bt->flat_first_dim() == static_cast<size_t>(k_rank) &&
+                   bt->flat_last_dim() == static_cast<size_t>(n),
                "Flux RS: expected b shape (k/world_size, n) when transb=true.");
   } else {
-    NVTE_CHECK(bt->data.shape[0] == static_cast<size_t>(n) && bt->data.shape[1] == static_cast<size_t>(k_rank),
+    NVTE_CHECK(bt->flat_first_dim() == static_cast<size_t>(n) &&
+                   bt->flat_last_dim() == static_cast<size_t>(k_rank),
                "Flux RS: expected b shape (n, k/world_size) when transb=false.");
   }
   NVTE_CHECK(m % ctx->world_size == 0,
              "Flux RS: m must divide world_size for reduce-scatter.");
-  NVTE_CHECK(dt->data.shape[0] == static_cast<size_t>(m_rank) && dt->data.shape[1] == static_cast<size_t>(n),
-             "Flux RS: expected d shape (m/world_size, n).");
-
-  const bool fp8_in = is_fp8_dtype(at->data.dtype);
-  NVTE_CHECK(is_fp8_dtype(bt->data.dtype) == fp8_in,
-             "Flux RS: input and weight must both be FP8 or both non-FP8.");
-  if (fp8_in) {
-    // FP8 forbids transpose_weight=true (flux/src/gemm_rs/gemm_rs.cpp). Callers must use
-    // transb=false and TN layout; tests remap NT via BNN slicing instead.
-    NVTE_CHECK(!transb, "Flux RS FP8: transb must be false (transpose_weight forbidden for FP8).");
-    NVTE_CHECK(input_scale != nullptr && weight_scale != nullptr,
-               "Flux RS FP8: input_scale and weight_scale pointers are required.");
-    NVTE_CHECK(quant_mode == kFluxQuantPerTensor || quant_mode == kFluxQuantPerChannel,
-               "Flux RS FP8: quant_mode must be PerTensor (1) or PerChannel (2).");
-  } else {
-    NVTE_CHECK(quant_mode == 0, "Flux RS: quant_mode must be 0 for non-FP8.");
-  }
+  NVTE_CHECK(dt->flat_first_dim() == static_cast<size_t>(m_rank) &&
+                 dt->flat_last_dim() == static_cast<size_t>(n),
+             "Flux RS: expected d shape (", m_rank, ", ", n, "), got (",
+             dt->flat_first_dim(), ", ", dt->flat_last_dim(), ").");
 
   const c10::ScalarType in_st = te_dtype_to_torch_scalar(at->data.dtype);
-  const c10::ScalarType out_st = te_dtype_to_torch_scalar(dt->data.dtype);
+  const c10::ScalarType out_st = flux_output_dtype(at, dt);
 
-  // Create a new GemmRS instance for each call to avoid state pollution issues.
-  // transpose_weight 由 TE 的 transb 控制：transb=true → transpose_weight=true（NN kernel），
-  // transb=false → transpose_weight=false（TN kernel）。
-  // FP8 + NT 路径由用例层用 BNN 切分处理，避免触发 Flux 的限制。
-  auto gemm_rs = std::make_unique<bytedance::flux::GemmRS>(
-      ctx->process_group, ctx->nnodes, static_cast<int32_t>(m), static_cast<int32_t>(n), in_st,
-      out_st,
-      /*transpose_weight=*/transb,
-      false, to_flux_quant_mode(quant_mode));
+  // Keep IPC buffers and signals alive across calls with the same shape.
+  const NVTEFluxCommGemmCtx::OperatorKey key{
+      m, n, k, static_cast<int>(in_st), static_cast<int>(out_st),
+      static_cast<int>(transb), quant_mode};
+  submit_flux(*ctx, main_stream, [&] {
+    auto &gemm_rs = ctx->rs_operators[key];
+    if (!gemm_rs) {
+      gemm_rs = std::make_unique<bytedance::flux::GemmRS>(
+          ctx->process_group, ctx->nnodes, static_cast<int32_t>(m), static_cast<int32_t>(n), in_st,
+          out_st,
+          /*transpose_weight=*/transb,
+          false, to_flux_quant_mode(quant_mode));
+    }
 
-  auto input_t = rowwise_nvte_to_torch(at);
-  auto weight_t = rowwise_nvte_to_torch(bt);
-  c10::optional<torch::Tensor> bias_opt = optional_bias(bias_t);
-  c10::optional<torch::Tensor> input_scale_opt;
-  c10::optional<torch::Tensor> weight_scale_opt;
-  if (quant_mode == kFluxQuantPerChannel) {
-    input_scale_opt = optional_fp32_scale(input_scale, {m, 1});
-    weight_scale_opt = optional_fp32_scale(weight_scale, {1, n});
-  } else {
-    input_scale_opt = optional_fp32_scale(input_scale, {1, 1});
-    weight_scale_opt = optional_fp32_scale(weight_scale, {1, 1});
-  }
-  c10::optional<torch::Tensor> output_scale_opt = optional_fp32_scale(output_scale, {1, 1});
+    auto input_t = rowwise_nvte_to_torch(at);
+    if (transa) input_t = input_t.transpose(0, 1).contiguous();
+    auto weight_t = rowwise_nvte_to_torch(bt);
+    const bool per_channel = quant_mode == kFluxQuantPerChannel;
+    auto input_scale_opt = optional_fp32_scale(input_scale, {per_channel ? m : 1, 1});
+    auto weight_scale_opt = optional_fp32_scale(weight_scale, {1, per_channel ? n : 1});
+    auto output_scale_opt = optional_fp32_scale(output_scale, {1, 1});
 
-  // Workaround: Empty PyTorch's CUDA cache to force fresh memory allocation.
-  // PyTorch's caching allocator may reuse the same memory block for the internal output
-  // buffer of successive GemmRS instances, causing stale data from prior calls.
-  c10::cuda::CUDACachingAllocator::emptyCache();
+    torch::Tensor ret =
+        gemm_rs->forward(input_t, weight_t, c10::nullopt, input_scale_opt, weight_scale_opt,
+                         output_scale_opt, false);
 
-  torch::Tensor ret =
-      gemm_rs->forward(input_t, weight_t, bias_opt, input_scale_opt, weight_scale_opt,
-                       output_scale_opt, false);
+    NVTE_CHECK(ret.is_cuda() && ret.get_device() == ctx->device && ret.scalar_type() == out_st,
+               "Flux RS: unexpected result device or dtype.");
+    NVTE_CHECK(ret.dim() == 2 && ret.size(0) == m_rank && ret.size(1) == n,
+               "Flux RS: unexpected result shape.");
+    const auto requested = te_dtype_to_torch_scalar(dt->data.dtype);
+    if (ret.scalar_type() != requested) {
+      auto dst = rowwise_nvte_to_torch(dt);
+      dst.copy_(ret);
+      epilogue.apply(dst);
+      return;
+    }
+    if (!ret.is_contiguous()) ret = ret.contiguous();
+    epilogue.apply(ret);
 
-  // GemmRS uses internal CUDA streams for NCCL communication.
-  // We must ensure ALL internal kernels complete before copying data and destroying the object.
-  NVTE_CHECK_CUDA(cudaDeviceSynchronize());
-
-  NVTE_CHECK(ret.is_cuda(), "Flux RS: forward must return CUDA tensor.");
-  NVTE_CHECK(dt->data.dptr != nullptr, "Flux RS: output tensor has no data.");
-  NVTE_CHECK(ret.numel() == static_cast<int64_t>(dt->data.shape[0] * dt->data.shape[1]),
-             "Flux RS: output shape mismatch vs Flux result.");
-
-  // Ensure ret is contiguous before copying
-  if (!ret.is_contiguous()) {
-    ret = ret.contiguous();
-  }
-
-  // Copy data while gemm_rs is still alive and ret's memory is valid.
-  NVTE_CHECK_CUDA(cudaMemcpyAsync(dt->data.dptr, ret.data_ptr(), ret.nbytes(),
-                                  cudaMemcpyDeviceToDevice, main_stream));
-  NVTE_CHECK_CUDA(cudaStreamSynchronize(main_stream));
+    NVTE_CHECK(dt->data.dptr != nullptr, "Flux RS: output tensor has no data.");
+    NVTE_CHECK_CUDA(cudaMemcpyAsync(dt->data.dptr, ret.data_ptr(), ret.nbytes(),
+                                   cudaMemcpyDeviceToDevice, ctx->stream));
+  });
 }
 
 }  // namespace transformer_engine

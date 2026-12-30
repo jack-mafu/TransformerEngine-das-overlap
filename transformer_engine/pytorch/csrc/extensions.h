@@ -810,6 +810,9 @@ class CommOverlapHelper : torch::CustomClassHolder {
   void ub_barrier(ExtComm comm);
 
   NcclCommSharedPtr get_nccl_comm(std::string comm_name);
+#if defined(USE_ROCM) && defined(NVTE_WITH_CUBLASMP)
+  c10d::ProcessGroup *get_flux_group() const;
+#endif
 };
 
 class CommOverlap : torch::CustomClassHolder, public transformer_engine::CommOverlapBase {

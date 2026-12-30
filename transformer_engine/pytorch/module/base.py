@@ -93,6 +93,7 @@ _dummy_wgrads = {}
 _ub_communicators = None
 _ub_initialized = False
 _ub_with_cublasmp = False
+_ub_owned_flux_group = None
 _MIN_STREAM_PRIORITY, _MAX_STREAM_PRIORITY = None, None
 layers_atomic_ring_exchange = []
 
@@ -158,6 +159,8 @@ def get_dummy_wgrad(shape: list, dtype: torch.dtype, zero=False) -> torch.Tensor
     return _dummy_wgrads[key].detach()
 
 ub_comm_cu_nums = int(os.getenv("NVTE_UB_COMM_CU_NUMS", "8"))
+
+
 def initialize_ub(
     shape: list,
     tp_size: int,
@@ -220,10 +223,14 @@ def initialize_ub(
                         option and always initializes Userbuffers with direct MPI calls in C++,
                         which also requires ``MPI_HOME=/path/to/mpi/root`` to be set at compile time.
     with_cublasmp : bool = False
-                    Whether to use cuBlasMp for the all-gather and reduce-scatter overlaps. TE must
-                    be compiled with `NVTE_WITH_CUBLASMP=1` for this option to work.
+                    Use cuBLASMp on CUDA or Flux on ROCm for all-gather and reduce-scatter
+                    overlaps. Requires a build with NVTE_WITH_CUBLASMP=1. Defaults to Userbuffers.
 
     """
+    use_flux = torch.version.hip is not None and with_cublasmp
+    if use_flux and not getattr(tex, "_has_flux_comm_gemm", False):
+        raise RuntimeError("Flux overlap requires a ROCm build with NVTE_WITH_CUBLASMP=1")
+
     # The cuBLASMp backend falls back to a non-multicast algorithm in C++ when multicast is
     # unsupported or disabled (via UB_SKIPMC), so only enforce the multicast requirement for
     # the Userbuffers backend.
@@ -269,9 +276,7 @@ def initialize_ub(
     global _ub_communicators, _ub_with_cublasmp
     if _ub_communicators is not None:
         raise RuntimeError("UB communicators are already initialized.")
-    _ub_communicators = {}
-    _ub_with_cublasmp = with_cublasmp
-
+    owned_group = None
     if tex.ubuf_built_with_mpi() and not with_cublasmp:
         # We're bootstrapping with direct calls to MPI in Userbuffers code so we need to force
         # an MPI_Init() here by creating a new MPI process group...
@@ -290,7 +295,12 @@ def initialize_ub(
         # MPI-bootstrap helper does not provide.
         if not torch.distributed.is_initialized():
             raise RuntimeError("torch.distributed must be initialized before using Userbuffers")
-        if bootstrap_backend is None:
+        if use_flux:
+            # Flux needs a GPU TP group even when the requested bootstrap is Gloo or MPI.
+            if not torch.distributed.is_nccl_available():
+                raise RuntimeError("Flux requires NCCL/RCCL support")
+            bootstrap_backend = "nccl"
+        elif bootstrap_backend is None:
             bootstrap_backend = "nccl"
             if torch.distributed.is_mpi_available():
                 bootstrap_backend = "mpi"
@@ -308,30 +318,48 @@ def initialize_ub(
                     f"bootstrap Userbuffers with '{bootstrap_backend}' collectives."
                 )
 
-        world_group = torch.distributed.new_group(backend=bootstrap_backend)
+        # Flux borrows WORLD for global topology; only the TP group runs GPU collectives.
+        world_group = (
+            torch.distributed.group.WORLD
+            if use_flux
+            else torch.distributed.new_group(backend=bootstrap_backend)
+        )
         world_rank = torch.distributed.get_rank(world_group)
         world_size = torch.distributed.get_world_size(world_group)
+        if use_flux:
+            if tp_size <= 0 or world_size % tp_size:
+                raise ValueError(f"Flux TP size {tp_size} must divide world size {world_size}")
+            local_size = int(os.getenv("LOCAL_WORLD_SIZE", world_size))
+            if local_size <= 0 or local_size % tp_size:
+                raise ValueError("Flux requires each TP domain to fit on one node")
 
         num_domains = world_size // tp_size
         mydomain_idx = world_rank // tp_size
-        if num_domains > 1:
+        tp_domain_group = world_group
+        if num_domains > 1 or (use_flux and torch.distributed.get_backend(world_group) != "nccl"):
             ranks_per_domain_list = [
                 [i * tp_size + t for t in range(tp_size)] for i in range(num_domains)
             ]
             tp_domain_group, _ = torch.distributed.new_subgroups_by_enumeration(
                 ranks_per_domain_list, backend=bootstrap_backend
             )
+            if use_flux:
+                owned_group = tp_domain_group
+        try:
             local_rank = torch.distributed.get_rank(tp_domain_group)
             tp_domain_ranks = torch.distributed.get_process_group_ranks(tp_domain_group)
-
+            if use_flux:
+                start = mydomain_idx * tp_size
+                if (
+                    tp_domain_ranks != list(range(start, start + tp_size))
+                    or local_rank != world_rank % tp_size
+                ):
+                    raise RuntimeError("Flux TP membership or rank order does not match the TE domain")
             helper = tex.CommOverlapHelper(world_group, tp_domain_group)
-        else:
-            # TP model on single NVLink domain, no replication, no data-parallelism
-            mydomain_idx = 0
-            local_rank = world_rank
-            tp_domain_ranks = list(range(world_size))
-
-            helper = tex.CommOverlapHelper(world_group, world_group)
+        except Exception:
+            if owned_group is not None:
+                torch.distributed.destroy_process_group(owned_group)
+            raise
 
         if world_rank == 0:
             print(f"!!! [UB] Number of TP domains: {num_domains}\n", end="", flush=True)
@@ -341,6 +369,22 @@ def initialize_ub(
                 end="",
                 flush=True,
             )
+
+    global _ub_owned_flux_group
+    _ub_owned_flux_group = owned_group
+    _ub_communicators = {}
+    _ub_with_cublasmp = with_cublasmp
+
+    try:
+        _initialize_ub_layers(helper, shape, tp_size, quantization_modes, dtype, ub_cfgs, with_cublasmp)
+    except Exception:
+        if use_flux:
+            destroy_ub()
+        raise
+
+
+def _initialize_ub_layers(helper, shape, tp_size, quantization_modes, dtype, ub_cfgs, with_cublasmp):
+    """Configure layer overlaps with the bootstrap helper shared by all TP operations."""
 
     # Default buffer precision: AllGather buffers use fp8 when using fp8 recipe
     layers_all_gather_overlap = [
@@ -624,8 +668,12 @@ def get_ub_is_fp8(name: str, use_fp8: bool) -> bool:
 
 def destroy_ub():
     """Destroy all allocated userbuffer communicators."""
-    global _ub_communicators, _ub_with_cublasmp, _ub_initialized
+    global _ub_communicators, _ub_with_cublasmp, _ub_initialized, _ub_owned_flux_group
     _ub_communicators = None
+    if _ub_owned_flux_group is not None:
+        group, _ub_owned_flux_group = _ub_owned_flux_group, None
+        if torch.distributed.is_initialized():
+            torch.distributed.destroy_process_group(group)
     _ub_with_cublasmp = False
     _ub_initialized = False
     global layers_atomic_ring_exchange

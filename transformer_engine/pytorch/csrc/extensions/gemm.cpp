@@ -174,6 +174,9 @@ std::vector<py::object> gemm(py::handle A, bool transa, py::handle B, bool trans
   size_t tp_size = 1;
   size_t tp_dim = 0;
   if (comm_overlap && !bulk_overlap && comm_overlap->with_cublasmp()) {
+#if defined(USE_ROCM) && defined(NVTE_WITH_CUBLASMP)
+    NVTE_CHECK(alpha == 1.0f, "Flux AG/RS only supports alpha=1.");
+#endif
     tp_size = comm_overlap->get_tp_size();
     tp_dim = (comm_type.value() == CommOverlapType::AG) ? 0 : 1;
   }

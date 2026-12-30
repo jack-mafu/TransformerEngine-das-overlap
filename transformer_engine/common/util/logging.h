@@ -32,9 +32,9 @@
 #include "nccl.h"
 #endif
 
-#ifdef NVTE_WITH_CUBLASMP
+#if defined(NVTE_WITH_CUBLASMP) && !defined(USE_ROCM)
 #include <cublasmp.h>
-#endif  // NVTE_WITH_CUBLASMP
+#endif  // NVTE_WITH_CUBLASMP && !USE_ROCM
 
 #ifdef NVTE_WITH_CUSOLVERMP
 #ifdef __HIP_PLATFORM_AMD__
@@ -152,7 +152,7 @@
     }                                                                            \
   } while (false)
 
-#ifdef NVTE_WITH_CUBLASMP
+#if defined(NVTE_WITH_CUBLASMP) && !defined(USE_ROCM)
 
 #define NVTE_CHECK_CUBLASMP(expr)                                      \
   do {                                                                 \
@@ -162,7 +162,7 @@
     }                                                                  \
   } while (false)
 
-#endif  // NVTE_WITH_CUBLASMP
+#endif  // NVTE_WITH_CUBLASMP && !USE_ROCM
 
 #ifdef NVTE_WITH_CUSOLVERMP
 
