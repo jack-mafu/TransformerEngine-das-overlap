@@ -470,6 +470,30 @@ CublasMpDims compute_rs_dims(const TensorWrapper &A, bool transa, const TensorWr
 
 }  // namespace
 
+#if defined(USE_ROCM) && defined(NVTE_WITH_CUBLASMP)
+bool CommOverlapCore::try_flux_ag_backward(
+    const TensorWrapper &weight, const TensorWrapper &dy, const TensorWrapper &dx,
+    cudaStream_t stream, const std::function<void(const at::Tensor &)> &wgrad) {
+  auto [m, n, k] = compute_ag_dims(weight, false, dy, false, _tp_size);
+  bool submitted = false;
+  dispatch_flux_ag(_cublasmp_ctx, m, n, k, weight.data(), dy.data(), dx.data(), nullptr, nullptr,
+                   false, false, true, false, _num_comm_sm, stream, nullptr,
+                   [&](const at::Tensor &gathered) {
+                     wgrad(gathered);
+                     submitted = true;
+                   });
+  return submitted;
+}
+
+void CommOverlapCore::flux_rs_output(const TensorWrapper &A, bool transa, const TensorWrapper &B,
+                                     const TensorWrapper &D, bool grad, cudaStream_t stream,
+                                     at::Tensor &output) {
+  auto [m, n, k] = compute_rs_dims(A, transa, B, false, _tp_size);
+  dispatch_flux_rs(_cublasmp_ctx, m, n, k, A.data(), B.data(), D.data(), nullptr, nullptr,
+                   transa, false, grad, false, _num_comm_sm, stream, &output);
+}
+#endif
+
 /***************************************************************************************************
  * Comm+GEMM Overlap Base (Pipelined / Collective)
  **************************************************************************************************/
@@ -1102,9 +1126,15 @@ void CommOverlapP2PBase::atomic_gemm_overlap_ag(
     auto [m, n, k] = compute_ag_dims(A, transa, B, transb, _tp_size);
     // col-major GEMM compute overlapped with all-gather on input B
     // (M/P, K) x [(K, N/P) -(AG)-> (K, N)] = (M/P, N)
+#if defined(USE_ROCM) && defined(NVTE_WITH_CUBLASMP)
+    dispatch_flux_ag(_cublasmp_ctx, m, n, k, A.data(), B.data(), D.data(), bias.data(),
+                     pre_gelu_out.data(), transa, transb, grad, accumulate, _num_comm_sm,
+                     stream_main, B_copy.numel() ? B_copy.data() : nullptr);
+#else
     nvte_all_gather_gemm(_cublasmp_ctx, m, n, k, A.data(), B.data(), D.data(), bias.data(),
                          pre_gelu_out.data(), transa, transb, grad, accumulate, _num_comm_sm,
                          stream_main, _algo_type);
+#endif
     return;
   }
 
@@ -1214,9 +1244,15 @@ void CommOverlapP2PBase::split_overlap_ag(const TensorWrapper &A, bool transa,
     auto [m, n, k] = compute_ag_dims(A, transa, B, transb, _tp_size);
     // col-major GEMM compute overlapped with all-gather on input B
     // (M/P, K) x [(K, N/P) -(AG)-> (K, N)] = (M/P, N)
+#if defined(USE_ROCM) && defined(NVTE_WITH_CUBLASMP)
+    dispatch_flux_ag(_cublasmp_ctx, m, n, k, A.data(), B.data(), D.data(), bias.data(),
+                     pre_gelu_out.data(), transa, transb, grad, accumulate, _num_comm_sm,
+                     stream_main, B_copy.numel() ? B_copy.data() : nullptr);
+#else
     nvte_all_gather_gemm(_cublasmp_ctx, m, n, k, A.data(), B.data(), D.data(), bias.data(),
                          pre_gelu_out.data(), transa, transb, grad, accumulate, _num_comm_sm,
                          stream_main, _algo_type);
+#endif
     return;
   }
 

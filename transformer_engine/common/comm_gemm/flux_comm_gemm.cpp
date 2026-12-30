@@ -175,7 +175,8 @@ struct NVTEFluxCommGemmCtx {
   int32_t nnodes = 1;
   int world_size = 1;
   c10::DeviceIndex device;
-  cudaStream_t stream;  // Execution stream owned by the enclosing context.
+  cudaStream_t stream;  // Default stream or the enclosing context's owned stream.
+  bool bound = false;
   using Event = std::unique_ptr<std::remove_pointer_t<cudaEvent_t>, decltype(&cudaEventDestroy)>;
   struct Events {
     Event input_ready;
@@ -221,10 +222,24 @@ NVTEFluxCommGemmCtx::Events &get_submission_events(NVTEFluxCommGemmCtx &ctx) {
 }
 
 template <typename Submit>
-void submit_flux(NVTEFluxCommGemmCtx &ctx, cudaStream_t caller_stream, Submit submit) {
+void submit_flux(NVTEFluxCommGemmCtx &ctx, cudaStream_t caller_stream, Submit submit,
+                 bool require_same_stream = false) {
   // Flux captures the Torch current stream at construction and keeps using it
   // on reuse. Submit construction and forward under the same stream guard.
   std::lock_guard<std::mutex> lock(ctx.submission_mutex);
+  // Only borrow the default stream: external streams may die before the cache.
+  if (!ctx.bound) {
+    if (caller_stream == nullptr) ctx.stream = nullptr;
+    ctx.bound = true;
+  }
+  // A fused consumer must use the caller's workspace on its original stream.
+  // Decline before launching any part of the collective, under the binding lock.
+  if (require_same_stream && caller_stream != ctx.stream) return;
+  if (caller_stream == ctx.stream &&
+      c10::cuda::getCurrentCUDAStream(ctx.device).stream() == caller_stream) {
+    submit();
+    return;
+  }
   const c10::cuda::CUDAStreamGuard guard(ctx.stream
       ? c10::cuda::getStreamFromExternal(ctx.stream, ctx.device)
       : c10::cuda::getDefaultCUDAStream(ctx.device));
@@ -357,7 +372,8 @@ void nvte_flux_all_gather_gemm(NVTEFluxCommGemmCtx *ctx, int64_t m, int64_t n, i
                                bool transb, bool grad, bool accumulate, int /*comm_sm_count*/,
                                cudaStream_t main_stream, const float *input_scale,
                                const float *weight_scale, const float *output_scale,
-                               int quant_mode) {
+                               int quant_mode, NVTETensor gathered,
+                               const std::function<void(const at::Tensor &)> &consume) {
   NVTE_API_CALL(nvte_flux_all_gather_gemm);
   NVTE_CHECK(ctx != nullptr, "Flux: null context.");
 
@@ -430,9 +446,24 @@ void nvte_flux_all_gather_gemm(NVTEFluxCommGemmCtx *ctx, int64_t m, int64_t n, i
     ag_gemm.operation->forward(input_t, weight_t, c10::nullopt, input_scale_opt, weight_scale_opt,
                                output_scale_opt, false, flux_out);
     if (cast_output) output_t.copy_(flux_out);
+    if (consume) {
+      // Submit the read under submission_mutex, before the next local copy and
+      // the ready event preceding Flux's peer barrier on the same stream.
+      const auto src = ag_gemm.operation->gather_input();
+      NVTE_CHECK(src.scalar_type() == in_st && src.is_contiguous() && src.numel() == m * k,
+                 "Flux AG: invalid gathered input for wgrad.");
+      consume(src.view({m, k}));
+    } else if (gathered != nullptr) {
+      // Preserve the IPC buffer contents even if wgrad is deferred.
+      auto dst = rowwise_nvte_to_torch(convertNVTETensorCheck(gathered));
+      auto src = ag_gemm.operation->gather_input();
+      NVTE_CHECK(dst.scalar_type() == src.scalar_type() && dst.numel() == m * k &&
+                     src.numel() == dst.numel(), "Flux AG: invalid gathered input buffer.");
+      dst.copy_(src.view_as(dst));
+    }
     ag_gemm.needs_drain = false;
     epilogue.apply(output_t);
-  });
+  }, /*require_same_stream=*/static_cast<bool>(consume));
 }
 
 void nvte_flux_gemm_reduce_scatter(NVTEFluxCommGemmCtx *ctx, int64_t m, int64_t n, int64_t k,
@@ -441,7 +472,7 @@ void nvte_flux_gemm_reduce_scatter(NVTEFluxCommGemmCtx *ctx, int64_t m, int64_t 
                                     bool transb, bool grad, bool accumulate, int /*comm_sm_count*/,
                                     cudaStream_t main_stream, const float *input_scale,
                                     const float *weight_scale, const float *output_scale,
-                                    int quant_mode) {
+                                    int quant_mode, at::Tensor *owned_output) {
   NVTE_API_CALL(nvte_flux_gemm_reduce_scatter);
   NVTE_CHECK(ctx != nullptr, "Flux: null context.");
 
@@ -513,15 +544,21 @@ void nvte_flux_gemm_reduce_scatter(NVTEFluxCommGemmCtx *ctx, int64_t m, int64_t 
     NVTE_CHECK(ret.dim() == 2 && ret.size(0) == m_rank && ret.size(1) == n,
                "Flux RS: unexpected result shape.");
     const auto requested = te_dtype_to_torch_scalar(dt->data.dtype);
-    if (ret.scalar_type() != requested) {
+    if (ret.scalar_type() != requested && owned_output == nullptr) {
       auto dst = rowwise_nvte_to_torch(dt);
       dst.copy_(ret);
       epilogue.apply(dst);
       return;
     }
+    if (ret.scalar_type() != requested) ret = ret.to(requested);
     if (!ret.is_contiguous()) ret = ret.contiguous();
     epilogue.apply(ret);
 
+    if (owned_output != nullptr) {
+      // GemmRS allocates the final reduction separately from its reusable IPC buffers.
+      *owned_output = std::move(ret);
+      return;
+    }
     NVTE_CHECK(dt->data.dptr != nullptr, "Flux RS: output tensor has no data.");
     NVTE_CHECK_CUDA(cudaMemcpyAsync(dt->data.dptr, ret.data_ptr(), ret.nbytes(),
                                    cudaMemcpyDeviceToDevice, ctx->stream));

@@ -747,7 +747,7 @@ void nvte_all_gather_gemm(NVTECommGemmCtx* ctx, int64_t m, int64_t n, int64_t k,
                                d, bias, pre_act_out, main_stream);
   }
   transformer_engine::dispatch_flux_ag(ctx, m, n, k, a, b, d, bias, pre_act_out, transa, transb,
-                                       grad, accumulate, comm_sm_count, main_stream);
+                                       grad, accumulate, comm_sm_count, main_stream, nullptr);
 #else
   cublasmp_gemm(AgGemmInitMatrices, ctx, algo, m, n, k, convertNVTETensorCheck(a),
                 convertNVTETensorCheck(b), convertNVTETensorCheck(d), convertNVTETensorCheck(bias),
@@ -760,7 +760,9 @@ void nvte_all_gather_gemm(NVTECommGemmCtx* ctx, int64_t m, int64_t n, int64_t k,
 void transformer_engine::dispatch_flux_ag(NVTECommGemmCtx *ctx, int64_t m, int64_t n, int64_t k,
                       NVTETensor a, NVTETensor b, NVTETensor d, NVTETensor bias,
                       NVTETensor pre_act_out, bool transa, bool transb, bool grad,
-                      bool accumulate, int comm_sm_count, cudaStream_t main_stream) {
+                      bool accumulate, int comm_sm_count, cudaStream_t main_stream,
+                      NVTETensor gathered,
+                      const std::function<void(const at::Tensor &)> &consume) {
   NVTE_CHECK(ctx && ctx->flux_ctx, "Flux: missing context.");
   NVTE_COMM_GEMM_FLUX_LOG(
       "nvte_all_gather_gemm: Flux path m=%lld n=%lld k=%lld transa=%d transb=%d grad=%d "
@@ -772,13 +774,15 @@ void transformer_engine::dispatch_flux_ag(NVTECommGemmCtx *ctx, int64_t m, int64
   nvte_flux_all_gather_gemm(ctx->flux_ctx, n, m, k, b, a, d, bias, pre_act_out,
                             /*transa=*/transb, /*transb=*/!transa,
                             grad, accumulate, comm_sm_count, main_stream, scales.input_scale,
-                            scales.weight_scale, scales.output_scale, scales.quant_mode);
+                            scales.weight_scale, scales.output_scale, scales.quant_mode, gathered,
+                            consume);
 }
 
 void transformer_engine::dispatch_flux_rs(
     NVTECommGemmCtx *ctx, int64_t m, int64_t n, int64_t k, NVTETensor a, NVTETensor b,
     NVTETensor d, NVTETensor bias, NVTETensor pre_act_out, bool transa, bool transb,
-    bool grad, bool accumulate, int comm_sm_count, cudaStream_t main_stream) {
+    bool grad, bool accumulate, int comm_sm_count, cudaStream_t main_stream,
+    at::Tensor *owned_output) {
   NVTE_CHECK(ctx && ctx->flux_ctx, "Flux RS: missing context.");
   NVTE_COMM_GEMM_FLUX_LOG(
       "nvte_gemm_reduce_scatter: Flux path m=%lld n=%lld k=%lld transa=%d transb=%d grad=%d "
@@ -791,7 +795,7 @@ void transformer_engine::dispatch_flux_rs(
                                 /*transa=*/transb, /*transb=*/!transa,
                                 grad, accumulate, comm_sm_count, main_stream,
                                 scales.input_scale, scales.weight_scale, scales.output_scale,
-                                scales.quant_mode);
+                                scales.quant_mode, owned_output);
 }
 #endif
 
@@ -808,7 +812,7 @@ void nvte_gemm_reduce_scatter(NVTECommGemmCtx* ctx, int64_t m, int64_t n, int64_
                                d, bias, pre_act_out, main_stream);
   }
   dispatch_flux_rs(ctx, m, n, k, a, b, d, bias, pre_act_out, transa, transb, grad,
-                   accumulate, comm_sm_count, main_stream);
+                   accumulate, comm_sm_count, main_stream, nullptr);
 #else
   cublasmp_gemm(GemmRsInitMatrices, ctx, algo, m, n, k, convertNVTETensorCheck(a),
                 convertNVTETensorCheck(b), convertNVTETensorCheck(d), convertNVTETensorCheck(bias),

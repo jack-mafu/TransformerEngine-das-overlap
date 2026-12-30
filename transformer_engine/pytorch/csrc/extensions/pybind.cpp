@@ -732,6 +732,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
 
 #if defined(USE_ROCM) && defined(NVTE_WITH_CUBLASMP)
   m.attr("_has_flux_comm_gemm") = true;
+  m.def("_try_flux_linear_backward", transformer_engine::pytorch::try_flux_linear_backward,
+        py::call_guard<py::gil_scoped_release>());
 #endif
   py::class_<CommOverlapHelper>(m, "CommOverlapHelper")
       .def(py::init<>(), py::call_guard<py::gil_scoped_release>())

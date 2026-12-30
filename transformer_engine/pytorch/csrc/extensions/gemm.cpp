@@ -137,6 +137,48 @@ GroupedGemmConfig prepare_grouped_gemm_config(at::Tensor alpha, at::Tensor beta,
 
 }  // namespace detail
 
+#if defined(USE_ROCM) && defined(NVTE_WITH_CUBLASMP)
+// BF16 row-parallel backward with immediate accumulation into main_grad. No
+// borrowed tensor escapes to Python, even when another thread uses this UB.
+MaybeTensor try_flux_linear_backward(CommOverlapCore &ub, at::Tensor weight, at::Tensor dy,
+                                     at::Tensor x, at::Tensor dw, at::Tensor workspace,
+                                     bool accumulate, bool split_accumulator) {
+  if (!ub.with_cublasmp() || ub.get_tp_size() <= 1 || !dy.is_cuda() || weight.dim() != 2 ||
+      dy.dim() < 2 || x.dim() < 2 || dw.sizes() != weight.sizes() ||
+      dw.scalar_type() != at::kFloat || workspace.scalar_type() != at::kByte ||
+      workspace.dim() != 1) return std::nullopt;
+  for (const auto *t : {&weight, &dy, &x, &dw, &workspace}) {
+    if (t->device() != dy.device() || !t->is_contiguous() || !t->numel()) return std::nullopt;
+  }
+  if (weight.scalar_type() != at::kBFloat16 || dy.scalar_type() != at::kBFloat16 ||
+      x.scalar_type() != at::kBFloat16 || dy.size(-1) != weight.size(0) ||
+      x.size(-1) != weight.size(1)) return std::nullopt;
+  const auto rows = dy.numel() / dy.size(-1) * ub.get_tp_size();
+  if (x.numel() / x.size(-1) != rows) return std::nullopt;
+  at::cuda::CUDAGuard guard(dy.device());
+  auto stream = at::cuda::getCurrentCUDAStream();
+  if (stream.stream() != nullptr) return std::nullopt;
+  auto dx = at::empty({rows, weight.size(1)}, dy.options());
+  const bool submitted = ub.try_flux_ag_backward(
+      makeTransformerEngineTensor(weight), makeTransformerEngineTensor(dy),
+      makeTransformerEngineTensor(dx), stream, [&](const at::Tensor &gathered) {
+        auto a = makeTransformerEngineTensor(x);
+        auto b = makeTransformerEngineTensor(gathered);
+        auto d = makeTransformerEngineTensor(dw);
+        auto ws = makeTransformerEngineTensor(workspace);
+        MatmulConfigWrapper config;
+        config.set_use_split_accumulator(split_accumulator);
+        const int sms = transformer_engine::cuda::sm_count(dy.get_device());
+        config.set_sm_count(sms - transformer_engine::getenv<int>("NVTE_EXT_MARGIN_SM", sms));
+        float alpha = 1.0f, beta = accumulate ? 1.0f : 0.0f;
+        nvte_cublas_gemm_v2(false, true, &alpha, a.data(), b.data(), &beta, d.data(), d.data(),
+                            ws.data(), config, stream);
+      });
+  if (!submitted) return std::nullopt;
+  return dx;
+}
+#endif
+
 std::pair<TensorWrapper, py::object> createOutputTensor(const std::vector<size_t>& shape,
                                                         DType dtype, py::handle quantizer) {
   std::unique_ptr<Quantizer> my_quantizer = convert_quantizer(quantizer);
@@ -202,6 +244,25 @@ std::vector<py::object> gemm(py::handle A, bool transa, py::handle B, bool trans
   }
 
   DType output_dtype = out_dtype ? *out_dtype : A_tensor.dtype();
+#if defined(USE_ROCM) && defined(NVTE_WITH_CUBLASMP)
+  // Flux allocates its own reduced tensor. Only adopt it when no caller buffer
+  // or epilogue needs to be honored. Keep the usual extra_output return contract.
+  if (tp_size > 1 && tp_dim == 1 && D.is_none() && quantizer.is_none() && !transb &&
+      !bias.has_value() && !gelu && !accumulate && output_dtype == DType::kBFloat16 &&
+      A_tensor.dtype() == output_dtype && B_tensor.dtype() == output_dtype &&
+      A_tensor.numel() && B_tensor.numel()) {
+    auto metadata = makeTransformerEngineTensor(nullptr, D_shape, output_dtype);
+    auto stream = at::cuda::getCurrentCUDAStream();
+    at::Tensor result;
+    NVTE_SCOPED_GIL_RELEASE({
+      comm_overlap->flux_rs_output(A_tensor, transa, B_tensor, metadata, grad, stream, result);
+      // Allocation belongs to the Flux stream. Protect subsequent caller-stream reads
+      // from allocator reuse even if Python immediately drops its last reference.
+      result.record_stream(stream.unwrap());
+    });
+    return {py::cast(result), none, none, extra_output.has_value() ? py::cast(extra_output) : none};
+  }
+#endif
   // Output tensor
   TensorWrapper D_tensor;
   if (D.is_none()) {

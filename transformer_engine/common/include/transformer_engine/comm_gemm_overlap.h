@@ -28,6 +28,7 @@
 bool nvte_built_with_cublasmp();
 
 #if defined(USE_ROCM) && defined(NVTE_WITH_CUBLASMP)
+namespace at { class Tensor; }
 namespace c10d { class ProcessGroup; }
 #endif
 
@@ -138,6 +139,14 @@ class CommOverlapCore {
 
   bool is_fp8_ubuf() { return _ubuf.element_size() == 1; }
 
+#if defined(USE_ROCM) && defined(NVTE_WITH_CUBLASMP)
+  // Returns false without submitting AG if the stream cannot be borrowed.
+  bool try_flux_ag_backward(const TensorWrapper &weight, const TensorWrapper &dy,
+                            const TensorWrapper &dx, cudaStream_t stream,
+                            const std::function<void(const at::Tensor &)> &wgrad);
+  void flux_rs_output(const TensorWrapper &A, bool transa, const TensorWrapper &B,
+                      const TensorWrapper &D, bool grad, cudaStream_t stream, at::Tensor &output);
+#endif
   bool with_cublasmp() { return _with_cublasmp; }
 
   virtual void bulk_overlap(const TensorWrapper &A, bool transa, const TensorWrapper &B,

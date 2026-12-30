@@ -144,6 +144,12 @@ void copy_to_kv_cache(at::Tensor new_k, at::Tensor new_v, at::Tensor k_cache, at
 
 using MaybeTensor = std::optional<at::Tensor>;
 
+#if defined(USE_ROCM) && defined(NVTE_WITH_CUBLASMP)
+MaybeTensor try_flux_linear_backward(CommOverlapCore &ub, at::Tensor weight, at::Tensor dy,
+                                     at::Tensor x, at::Tensor dw, at::Tensor workspace,
+                                     bool accumulate, bool split_accumulator);
+#endif
+
 std::vector<py::object> gemm(py::handle A, bool transa, py::handle B, bool transb, py::object D,
                              py::handle quantizer, std::optional<DType> out_dtype, MaybeTensor bias,
                              DType bias_type, bool gelu, MaybeTensor gelu_in, bool grad,

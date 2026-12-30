@@ -22,6 +22,7 @@
 
 #include <torch/csrc/distributed/c10d/ProcessGroup.hpp>
 #include <c10/util/intrusive_ptr.h>
+#include <functional>
 
 namespace transformer_engine {
 
@@ -67,7 +68,9 @@ void nvte_flux_all_gather_gemm(NVTEFluxCommGemmCtx *ctx, int64_t m, int64_t n, i
                                bool transb, bool grad, bool accumulate, int comm_sm_count,
                                cudaStream_t main_stream, const float *input_scale = nullptr,
                                const float *weight_scale = nullptr,
-                               const float *output_scale = nullptr, int quant_mode = 0);
+                               const float *output_scale = nullptr, int quant_mode = 0,
+                               NVTETensor gathered = nullptr,
+                               const std::function<void(const at::Tensor &)> &consume = {});
 
 /*! \brief GEMM + ReduceScatter, same roles as \ref nvte_gemm_reduce_scatter.
  *
@@ -86,17 +89,22 @@ void nvte_flux_gemm_reduce_scatter(NVTEFluxCommGemmCtx *ctx, int64_t m, int64_t 
                                     bool transb, bool grad, bool accumulate, int comm_sm_count,
                                     cudaStream_t main_stream, const float *input_scale = nullptr,
                                     const float *weight_scale = nullptr,
-                                    const float *output_scale = nullptr, int quant_mode = 0);
+                                    const float *output_scale = nullptr, int quant_mode = 0,
+                                    at::Tensor *owned_output = nullptr);
 
+// Shared dispatch for preallocated outputs and the PyTorch owning return path.
 void dispatch_flux_ag(NVTECommGemmCtx *ctx, int64_t m, int64_t n, int64_t k,
                       NVTETensor a, NVTETensor b, NVTETensor d, NVTETensor bias,
                       NVTETensor pre_act_out, bool transa, bool transb, bool grad,
-                      bool accumulate, int comm_sm_count, cudaStream_t main_stream);
+                      bool accumulate, int comm_sm_count, cudaStream_t main_stream,
+                      NVTETensor gathered,
+                      const std::function<void(const at::Tensor &)> &consume = {});
 
 void dispatch_flux_rs(NVTECommGemmCtx *ctx, int64_t m, int64_t n, int64_t k,
                       NVTETensor a, NVTETensor b, NVTETensor d, NVTETensor bias,
                       NVTETensor pre_act_out, bool transa, bool transb, bool grad,
-                      bool accumulate, int comm_sm_count, cudaStream_t main_stream);
+                      bool accumulate, int comm_sm_count, cudaStream_t main_stream,
+                      at::Tensor *owned_output);
 
 /*! \brief Inject an existing torch.distributed ProcessGroup for TE flux to reuse.
  *

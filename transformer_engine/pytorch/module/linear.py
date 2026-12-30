@@ -73,6 +73,7 @@ from ..distributed_weight import (
 from ..cpp_extensions import (
     general_gemm,
 )
+from ..cpp_extensions.gemm import get_cublas_workspace
 from ..constants import FP8BwdTensorIdx, FP8FwdTensorIdx, GemmParallelModes, dist_group_type
 from ..jit import no_torch_dynamo
 from ..graph import is_graph_capturing
@@ -1018,6 +1019,8 @@ def _linear_backward(args: LinearBwdArgs) -> Tuple[Union[torch.Tensor, None], ..
         if is_dist_weight:
             weight_fp8 = materialize_weight_for_backward(saved_weight)[0]
 
+        gathered_grad_output = None
+        flux_wgrad_done = False
         if bwd_args.requires_dgrad:
 
             # FSDP2: Re-create workspace from all-gathered weight when
@@ -1086,20 +1089,63 @@ def _linear_backward(args: LinearBwdArgs) -> Tuple[Union[torch.Tensor, None], ..
                 weight_for_dgrad = saved_weight
                 if isinstance(weight_for_dgrad, QuantizedTensorStorage):
                     weight_for_dgrad = weight_for_dgrad.dequantize(dtype=bwd_args.activation_dtype)
-            gemm_out, *_, reduce_scatter_out = general_gemm(
-                weight_for_dgrad,
-                grad_output,
-                layout="NN",
-                grad=True,
-                quantization_params=grad_input_quantizer,
-                out=gemm_out,
-                out_dtype=bwd_args.activation_dtype,
-                use_split_accumulator=use_split_accumulator,
-                ub=ub_obj_dgrad,
-                ub_type=ub_type_dgrad,
-                extra_output=reduce_scatter_out,
-                bulk_overlap=bwd_args.ub_bulk_dgrad,
-            )
+            # Flux can save the AG input for wgrad via the existing B_copy output.
+            if (
+                bwd_args.ub_overlap_ag
+                and bwd_args.requires_wgrad
+                and getattr(tex, "_has_flux_comm_gemm", False)
+                and ub_obj_dgrad.with_cublasmp()
+                and not bwd_args.ub_bulk_dgrad
+                and grad_output_quantizer is None
+                and grad_output.dtype == torch.bfloat16
+                and grad_output.numel() > 0
+            ):
+                # Consume the IPC buffer inside the AG submission only for plain,
+                # immediate row-parallel wgrad. Deferred consumers need a private copy.
+                if (
+                    bwd_args.parallel_mode == "row"
+                    and bwd_args.sequence_parallel
+                    and bwd_args.fuse_wgrad_accumulation
+                    and bwd_args.wgrad_store is None
+                    and not (bwd_args.fp8 or bwd_args.debug or bwd_args.custom)
+                    and not (bwd_args.use_bias or bwd_args.ub_bulk_wgrad or is_dist_weight)
+                    and bwd_args.activation_dtype == torch.bfloat16
+                    and grad_input_quantizer is None
+                    and grad_weight_quantizer is None
+                    and not bwd_args.backward_input_needs_gather
+                ):
+                    gemm_out = tex._try_flux_linear_backward(
+                        ub_obj_dgrad,
+                        weight_for_dgrad,
+                        grad_output,
+                        inputmat_total,
+                        main_grad,
+                        get_cublas_workspace(grad_output.device.index, False, False),
+                        not (bwd_args.is_first_microbatch or origin_weight_overwrites_main_grad),
+                        bwd_args.wgrad_use_split_accumulator,
+                    )
+                    flux_wgrad_done = gemm_out is not None
+                if not flux_wgrad_done:
+                    gathered_grad_output = grad_output.new_empty(
+                        grad_output.shape[0] * bwd_args.tp_size, *grad_output.shape[1:]
+                    )
+            if not flux_wgrad_done:
+                gemm_out, *_, reduce_scatter_out = general_gemm(
+                    weight_for_dgrad,
+                    grad_output,
+                    layout="NN",
+                    grad=True,
+                    quantization_params=grad_input_quantizer,
+                    out=gemm_out,
+                    out_dtype=bwd_args.activation_dtype,
+                    use_split_accumulator=use_split_accumulator,
+                    ub=ub_obj_dgrad,
+                    ub_type=ub_type_dgrad,
+                    extra_output=(
+                        gathered_grad_output if gathered_grad_output is not None else reduce_scatter_out
+                    ),
+                    bulk_overlap=bwd_args.ub_bulk_dgrad,
+                )
             nvtx_range_pop(f"{nvtx_label}.dgrad_gemm")
 
             # FSDP2 only handles deallocation all-gathered weights that it allocates.
@@ -1148,8 +1194,11 @@ def _linear_backward(args: LinearBwdArgs) -> Tuple[Union[torch.Tensor, None], ..
         # ``TransformerEngineBaseModule.grad_output_preprocess`` by passing the
         # grad_output quantizer. The columnwise data needed for wgrad is then
         # produced by ``update_usage(columnwise_usage=True)`` further below.
-        if (
+        if gathered_grad_output is not None:
+            grad_output = gathered_grad_output
+        elif (
             bwd_args.requires_wgrad
+            and not flux_wgrad_done
             and bwd_args.ub_overlap_ag
             and bwd_args.ub_obj_gradout is not None
             and bwd_args.ub_obj_gradout.with_cublasmp()
@@ -1167,7 +1216,10 @@ def _linear_backward(args: LinearBwdArgs) -> Tuple[Union[torch.Tensor, None], ..
         # --------------------------------------------------
 
         wgrad = None
-        if bwd_args.requires_wgrad:
+        if flux_wgrad_done:
+            if bwd_args.owns_input:
+                clear_tensor_data(inputmat_total)
+        elif bwd_args.requires_wgrad:
 
             # Prepare input tensor
             # Note: Synchronize tensor-parallel communication and
